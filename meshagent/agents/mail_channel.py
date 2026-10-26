@@ -518,6 +518,14 @@ class MailChannel(ThreadedChannel):
         queued_message = message_to_json(message=email_message, role=role)
         queued_message["thread_id"] = thread_id
 
+        # Validate decoded MIME names before any upload, including later parts.
+        for attachment in email_message.iter_attachments():
+            file_name = attachment.get_filename() or "attachment.bin"
+            if posixpath.isabs(file_name) or ".." in file_name.split("/"):
+                raise ValueError(
+                    "email attachment filename must stay within the attachments directory"
+                )
+
         folder_path = posixpath.join(
             uuid.uuid4().hex[:8],
             uuid.uuid4().hex[:8],
