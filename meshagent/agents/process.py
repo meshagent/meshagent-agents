@@ -7565,6 +7565,14 @@ class LLMAgentProcess(AgentProcess):
         automatic_turn_detection = (
             model_info is not None and model_info.turn_detection == "automatic"
         )
+        # Audio messages carry no per-turn authorization. A token from an
+        # explicit turn cannot authorize subsequent provider-detected turns.
+        if automatic_turn_detection and self._llm_delegation == "required":
+            logger.warning(
+                "rejecting automatic realtime audio: required LLM delegation "
+                "needs manual turn detection and an authorized TurnStart"
+            )
+            return
         expected_input_format = (
             _agent_audio_format_from_llm_audio_format(model_info.input_format)
             if model_info is not None
@@ -7751,6 +7759,18 @@ class LLMAgentProcess(AgentProcess):
         if "audio" not in self._current_model_modalities():
             return
 
+        model_info = self._current_model_info()
+        automatic_turn_detection = (
+            model_info is not None and model_info.turn_detection == "automatic"
+        )
+        # A standalone commit can also start the provider session.
+        if automatic_turn_detection and self._llm_delegation == "required":
+            logger.warning(
+                "rejecting automatic realtime audio: required LLM delegation "
+                "needs manual turn detection and an authorized TurnStart"
+            )
+            return
+
         session = await self.ensure_session_context(turn_id=self._turn_id)
         if not session.supports_realtime_audio:
             return
@@ -7758,10 +7778,6 @@ class LLMAgentProcess(AgentProcess):
         if turn_id is None:
             return
 
-        model_info = self._current_model_info()
-        automatic_turn_detection = (
-            model_info is not None and model_info.turn_detection == "automatic"
-        )
         if not automatic_turn_detection:
             self._pending_realtime_audio_chunks_by_turn_id[turn_id] = [
                 *self._pending_realtime_audio_chunks
