@@ -273,7 +273,7 @@ class BaseChatChannel(ThreadedChannel):
         for participant in participants:
             if participant.id == self.room.local_participant.id:
                 continue
-            self._send_agent_payload_nowait(
+            self._send_thread_event_nowait(
                 participant=participant,
                 payload=payload,
                 attachment=attachment,
@@ -352,6 +352,32 @@ class BaseChatChannel(ThreadedChannel):
 
         return payload
 
+    def _can_receive_thread_events(
+        self, *, participant_id: str, thread_id: str
+    ) -> bool:
+        supervisor = self.supervisor
+        return supervisor is None or supervisor.can_receive_thread_events(
+            channel_id=self.channel_id,
+            participant_id=participant_id,
+            thread_id=thread_id,
+        )
+
+    def _send_thread_event_nowait(
+        self,
+        *,
+        participant: Participant,
+        payload: dict[str, Any],
+        attachment: bytes | None = None,
+    ) -> None:
+        thread_id = payload.get("thread_id")
+        if isinstance(thread_id, str) and not self._can_receive_thread_events(
+            participant_id=participant.id, thread_id=thread_id
+        ):
+            return
+        self._send_agent_payload_nowait(
+            participant=participant, payload=payload, attachment=attachment
+        )
+
     def _send_agent_payload_nowait(
         self,
         *,
@@ -398,7 +424,7 @@ class BaseChatChannel(ThreadedChannel):
         for participant in self._open_participants(thread_id=thread_id):
             if participant.id == self.room.local_participant.id:
                 continue
-            self._send_agent_payload_nowait(participant=participant, payload=payload)
+            self._send_thread_event_nowait(participant=participant, payload=payload)
 
     def _buffer_agent_event(self, *, payload: dict[str, Any]) -> None:
         raw_thread_id = payload.get("thread_id")
@@ -624,7 +650,7 @@ class BaseChatChannel(ThreadedChannel):
         for participant in self._open_participants(thread_id=message.thread_id):
             if participant.id in {sender.id, self.room.local_participant.id}:
                 continue
-            self._send_agent_payload_nowait(participant=participant, payload=payload)
+            self._send_thread_event_nowait(participant=participant, payload=payload)
 
     def _handle_agent_control_payload(
         self,
@@ -677,7 +703,9 @@ class BaseChatChannel(ThreadedChannel):
                 thread_id=control_message.thread_id,
                 participant_id=sender.id,
             )
-            if control_message.load is not True:
+            if control_message.load is not True and (
+                self.supervisor is None or self.supervisor.thread_isolation == "global"
+            ):
                 self._send_buffered_agent_events(
                     thread_id=control_message.thread_id,
                     participant=sender,
@@ -692,6 +720,21 @@ class BaseChatChannel(ThreadedChannel):
             return False
 
         return False
+
+    def on_thread_open_authorized(
+        self, *, request: OpenThread, sender: Participant | None
+    ) -> None:
+        # Participant-connect and open are queued in order. Wait for the
+        # supervisor rather than racing its registered-identity snapshot.
+        if (
+            self.supervisor is not None
+            and self.supervisor.thread_isolation == "participant"
+            and sender is not None
+            and request.load is not True
+        ):
+            self._send_buffered_agent_events(
+                thread_id=request.thread_id, participant=sender
+            )
 
     def _supervisor_handles_start_thread(self) -> bool:
         supervisor = self.supervisor
@@ -845,11 +888,11 @@ class BaseChatChannel(ThreadedChannel):
                 source_message_id = payload.get("source_message_id")
                 if isinstance(source_message_id, str):
                     buffered_accepted_source_message_ids.add(source_message_id)
-            self._send_agent_payload_nowait(participant=participant, payload=payload)
+            self._send_thread_event_nowait(participant=participant, payload=payload)
 
         status_payload = self._thread_status_by_thread.get(thread_id)
         if status_payload is not None:
-            self._send_agent_payload_nowait(
+            self._send_thread_event_nowait(
                 participant=participant,
                 payload=status_payload,
             )
@@ -857,7 +900,7 @@ class BaseChatChannel(ThreadedChannel):
         for payload in self._coalesced_tool_argument_delta_payloads(
             thread_id=thread_id
         ):
-            self._send_agent_payload_nowait(participant=participant, payload=payload)
+            self._send_thread_event_nowait(participant=participant, payload=payload)
 
         for payload in self._pending_accepted_turn_payloads(thread_id=thread_id):
             source_message_id = payload.get("source_message_id")
@@ -866,7 +909,7 @@ class BaseChatChannel(ThreadedChannel):
                 and source_message_id in buffered_accepted_source_message_ids
             ):
                 continue
-            self._send_agent_payload_nowait(participant=participant, payload=payload)
+            self._send_thread_event_nowait(participant=participant, payload=payload)
 
     def _coalesced_tool_argument_delta_payloads(
         self, *, thread_id: str
@@ -1933,6 +1976,25 @@ class WebSocketChatChannel(BaseChatChannel):
             self._emit_participant_disconnected(participant=connection.participant)
             self._emit_participant_counts_changed()
 
+    def _send_thread_event_nowait(
+        self,
+        *,
+        participant: Participant,
+        payload: dict[str, Any],
+        attachment: bytes | None = None,
+    ) -> None:
+        thread_id = payload.get("thread_id")
+        if isinstance(thread_id, str) and not self._can_receive_thread_events(
+            participant_id=participant.id, thread_id=thread_id
+        ):
+            return
+        self._send_agent_payload_task(
+            participant=participant,
+            payload=payload,
+            attachment=attachment,
+            require_thread_access=True,
+        )
+
     def _send_agent_payload_nowait(
         self,
         *,
@@ -1952,6 +2014,7 @@ class WebSocketChatChannel(BaseChatChannel):
         participant: Participant,
         payload: dict[str, Any],
         attachment: bytes | None = None,
+        require_thread_access: bool = False,
     ) -> asyncio.Task[None] | None:
         if attachment is not None:
             payload = {**payload, "data": attachment}
@@ -1972,6 +2035,7 @@ class WebSocketChatChannel(BaseChatChannel):
                 previous_task=previous_task,
                 participant_id=participant.id,
                 message=agent_message,
+                require_thread_access=require_thread_access,
             )
         )
         self._send_tasks.add(task)
@@ -2010,18 +2074,36 @@ class WebSocketChatChannel(BaseChatChannel):
         await task
         return True
 
+    async def send_thread_event_to_participant_and_wait(
+        self,
+        *,
+        participant: Participant,
+        payload: AgentMessage,
+    ) -> bool:
+        task = self._send_agent_payload_task(
+            participant=participant,
+            payload=payload.model_dump(mode="json"),
+            require_thread_access=True,
+        )
+        if task is None:
+            return False
+        await task
+        return True
+
     async def _send_agent_message_to_websockets_after(
         self,
         *,
         previous_task: asyncio.Task[None] | None,
         participant_id: str,
         message: AgentMessage,
+        require_thread_access: bool = False,
     ) -> None:
         if previous_task is not None:
             await asyncio.gather(previous_task, return_exceptions=True)
         await self._send_agent_message_to_websockets(
             participant_id=participant_id,
             message=message,
+            require_thread_access=require_thread_access,
         )
 
     async def _send_agent_message_to_websockets(
@@ -2029,6 +2111,7 @@ class WebSocketChatChannel(BaseChatChannel):
         *,
         participant_id: str,
         message: AgentMessage,
+        require_thread_access: bool = False,
     ) -> None:
         connections = [
             *self._connections_by_participant_id.get(participant_id, []),
@@ -2057,6 +2140,14 @@ class WebSocketChatChannel(BaseChatChannel):
                 len(connections),
             )
         for connection in connections:
+            if (
+                require_thread_access
+                and thread_id is not None
+                and not self._can_receive_thread_events(
+                    participant_id=participant_id, thread_id=thread_id
+                )
+            ):
+                return
             if connection.websocket.closed:
                 logger.warning(
                     "skipping websocket agent message send to closed connection: "

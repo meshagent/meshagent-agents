@@ -1331,6 +1331,12 @@ class Channel:
     def channel_id(self) -> int | None:
         return self._channel_id
 
+    def on_thread_open_authorized(
+        self, *, request: OpenThread, sender: Participant | None
+    ) -> None:
+        """Notify the source channel after the supervisor checks thread access."""
+        del request, sender
+
     def handles(self, message: Message) -> bool:
         del message
         return True
@@ -1429,6 +1435,28 @@ class Channel:
         return self.send_agent_message_to_participant(
             participant=participant,
             payload=payload,
+        )
+
+    async def send_thread_event_to_participant_and_wait(
+        self,
+        *,
+        participant: Participant,
+        payload: AgentMessage,
+    ) -> bool:
+        supervisor = self.supervisor
+        if (
+            supervisor is not None
+            and isinstance(payload, AgentThreadMessage)
+            and not supervisor.can_receive_thread_events(
+                channel_id=self.channel_id,
+                participant_id=participant.id,
+                thread_id=payload.thread_id,
+            )
+        ):
+            # A denied delivery is handled; it must not fall back to a broadcast.
+            return True
+        return await self.send_agent_message_to_participant_and_wait(
+            participant=participant, payload=payload
         )
 
     def get_turn_toolkits(
@@ -1944,6 +1972,23 @@ class AgentSupervisor:
         if self._thread_isolation != "participant":
             return None
         return self._thread_namespace_by_thread_id.get(thread_id)
+
+    def can_receive_thread_events(
+        self, *, channel_id: int | None, participant_id: str, thread_id: str
+    ) -> bool:
+        """Authorize delivery without assigning ownership to a subscriber."""
+        if self._thread_isolation == "global":
+            return True
+        participant = self._participants_by_client_id.get((channel_id, participant_id))
+        if participant is None:
+            return False
+        namespace = self._participant_namespace(
+            participant=participant.to_participant()
+        )
+        return (
+            namespace is not None
+            and self.thread_namespace(thread_id=thread_id) == namespace
+        )
 
     def _participant_namespace(self, *, participant: Participant | None) -> str | None:
         if participant is None:
@@ -3772,6 +3817,10 @@ class AgentSupervisor:
             client_id = self._client_id_for_thread_tracking(message)
             if message_type == AGENT_MESSAGE_THREAD_OPEN:
                 assert isinstance(thread_message, OpenThread)
+                if isinstance(message.source, Channel):
+                    message.source.on_thread_open_authorized(
+                        request=thread_message, sender=message.sender
+                    )
                 backend = self.agent_backend_for_name(
                     backend_name=thread_message.backend
                 )
@@ -4119,7 +4168,7 @@ class AgentProcess:
         source = request_message.source
         sender = request_message.sender
         if source is not None and sender is not None and isinstance(source, Channel):
-            sent = await source.send_agent_message_to_participant_and_wait(
+            sent = await source.send_thread_event_to_participant_and_wait(
                 participant=sender,
                 payload=payload,
             )
@@ -7159,7 +7208,7 @@ class LLMAgentProcess(AgentProcess):
         source = request_message.source
         sender = request_message.sender
         if source is not None and sender is not None and isinstance(source, Channel):
-            sent = await source.send_agent_message_to_participant_and_wait(
+            sent = await source.send_thread_event_to_participant_and_wait(
                 participant=sender,
                 payload=payload,
             )

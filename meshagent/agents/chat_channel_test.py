@@ -4145,3 +4145,367 @@ async def test_websocket_chat_channel_drops_client_lifecycle_messages() -> None:
         await channel.stop(supervisor)
 
     assert supervisor.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["legacy", "open", "load", "stream", "websocket"])
+@pytest.mark.parametrize("isolation", ["participant", "global"])
+async def test_thread_subscription_delivery_requires_current_authorization(
+    transport, isolation
+):
+    from meshagent.agents.process import ChannelParticipant, ParticipantInfo
+
+    owner = _FakeParticipant(name="Owner", participant_id="owner-id")
+    outsider = _FakeParticipant(name="Outsider", participant_id="outsider-id")
+    room = _FakeRoom(participants=[owner, outsider], messaging_enabled=True)
+    channel = (
+        WebSocketChatChannel(room=room)
+        if transport == "websocket"
+        else MessagingChatChannel(room=room)
+    )
+    supervisor = _RecordingSupervisor()
+    supervisor.set_thread_isolation(isolation)
+    await channel.start(supervisor)
+    sockets = {}
+    streams = {}
+    try:
+        for participant in [owner, outsider]:
+            record = ChannelParticipant(
+                channel_id=channel.channel_id,
+                participant=ParticipantInfo.from_participant(participant),
+            )
+            supervisor._participants_by_client_id[record.key] = record
+            if transport == "websocket":
+                websocket = _FakeWebSocket()
+                sockets[participant.id] = websocket
+                channel._register_connection(
+                    connection=chat_channel_module._WebSocketChatConnection(
+                        participant=participant, websocket=websocket
+                    )
+                )
+        supervisor._thread_namespace_by_thread_id["private-thread"] = "Owner"
+        channel._event_buffer_by_thread["private-thread"] = [
+            {
+                "type": AGENT_EVENT_TEXT_CONTENT_DELTA,
+                "thread_id": "private-thread",
+                "turn_id": "turn-1",
+                "item_id": "item-1",
+                "text": "secret replay",
+            }
+        ]
+        channel._thread_status_by_thread["private-thread"] = {
+            "type": AGENT_EVENT_THREAD_STATUS,
+            "thread_id": "private-thread",
+            "status": "private status",
+        }
+        channel._tool_argument_delta_buffer_by_thread_item[
+            ("private-thread", "tool-1")
+        ] = {
+            "type": AGENT_EVENT_TOOL_CALL_ARGUMENTS_DELTA,
+            "thread_id": "private-thread",
+            "turn_id": "turn-1",
+            "item_id": "tool-1",
+            "delta": "secret argument",
+        }
+        channel._turn_input_payloads_by_message_id["pending-1"] = {
+            "type": AGENT_MESSAGE_TURN_START,
+            "thread_id": "private-thread",
+            "content": [],
+        }
+        # Changing a live display name cannot replace the registered identity.
+        outsider._attributes["name"] = "Owner"
+        for participant in [owner, outsider]:
+            payload = {
+                "type": AGENT_MESSAGE_THREAD_OPEN,
+                "thread_id": "private-thread",
+                "load": transport == "load",
+            }
+            if transport == "stream":
+                request = _FakeIncomingMessagingStreamRequest(
+                    stream_id=participant.id,
+                    from_participant_id=participant.id,
+                    message=payload,
+                    type=MESSAGING_CHAT_THREAD_SUBSCRIBE_TYPE,
+                )
+                streams[participant.id] = request.stream
+                room.messaging.emit_stream_request(request)
+                await _wait_until(
+                    lambda: (
+                        (participant.id, "private-thread") in channel._thread_streams
+                    )
+                )
+            elif transport == "legacy":
+                room.messaging.emit_message(
+                    RoomMessage(
+                        from_participant_id=participant.id,
+                        type="opened",
+                        message={"path": "private-thread"},
+                    )
+                )
+            elif transport == "websocket":
+                channel._handle_agent_control_payload(
+                    payload=payload, sender=participant
+                )
+            else:
+                room.messaging.emit_message(
+                    RoomMessage(
+                        from_participant_id=participant.id,
+                        type="agent-message",
+                        message={"payload": payload},
+                    )
+                )
+        if isolation == "participant" and transport != "legacy":
+            for participant in [owner, outsider]:
+                await supervisor._route(
+                    Message(
+                        data=OpenThread(
+                            type=AGENT_MESSAGE_THREAD_OPEN,
+                            thread_id="private-thread",
+                            load=transport == "load",
+                        ),
+                        sender=participant,
+                        source=channel,
+                    )
+                )
+        await channel.on_message(
+            Message(
+                data=AgentTextContentDelta(
+                    type=AGENT_EVENT_TEXT_CONTENT_DELTA,
+                    thread_id="private-thread",
+                    turn_id="turn-1",
+                    item_id="item-1",
+                    text="secret live",
+                )
+            )
+        )
+        channel._publish_thread_status_to_open_participants(
+            thread_id="private-thread",
+            status=AgentThreadStatus(
+                type=AGENT_EVENT_THREAD_STATUS,
+                thread_id="private-thread",
+                status="private live status",
+            ),
+        )
+        channel._broadcast_inbound_turn_input(
+            message=TurnStart(
+                type=AGENT_MESSAGE_TURN_START,
+                thread_id="private-thread",
+                content=[AgentTextContent(type="text", text="secret input")],
+            ),
+            sender=owner,
+        )
+        if transport == "websocket":
+            await asyncio.gather(*channel._send_tasks)
+            counts = {
+                key: len(value.sent_bytes) + len(value.sent_strings)
+                for key, value in sockets.items()
+            }
+        elif transport == "stream":
+            counts = {key: len(value.sent_messages) for key, value in streams.items()}
+        else:
+            counts = {
+                p.id: sum(m["to"].id == p.id for m in room.messaging.sent_messages)
+                for p in [owner, outsider]
+            }
+        assert counts[owner.id] >= 2
+        assert (
+            counts[outsider.id] == 0
+            if isolation == "participant"
+            else counts[outsider.id] >= 3
+        )
+    finally:
+        await channel.stop(supervisor)
+
+
+@pytest.mark.asyncio
+async def test_websocket_subscription_rechecks_authorization_after_queued_send():
+    from meshagent.agents.process import ChannelParticipant, ParticipantInfo
+
+    caller = _FakeParticipant(name="Owner", participant_id="owner-id")
+    channel = WebSocketChatChannel(room=_FakeRoom())
+    supervisor = _RecordingSupervisor()
+    supervisor.set_thread_isolation("participant")
+    await channel.start(supervisor)
+    websocket = _FakeWebSocket()
+    try:
+        channel._register_connection(
+            connection=chat_channel_module._WebSocketChatConnection(
+                participant=caller, websocket=websocket
+            )
+        )
+        record = ChannelParticipant(
+            channel_id=channel.channel_id,
+            participant=ParticipantInfo.from_participant(caller),
+        )
+        supervisor._participants_by_client_id[record.key] = record
+        supervisor._thread_namespace_by_thread_id["private-thread"] = "Owner"
+        channel._register_open_participant(
+            thread_id="private-thread", participant_id=caller.id
+        )
+        gate = asyncio.Event()
+        previous = asyncio.create_task(gate.wait())
+        channel._send_tasks_by_participant_id[caller.id] = previous
+        channel._publish_thread_status_to_open_participants(
+            thread_id="private-thread",
+            status=AgentThreadStatus(
+                type=AGENT_EVENT_THREAD_STATUS,
+                thread_id="private-thread",
+                status="private",
+            ),
+        )
+        supervisor._participants_by_client_id.pop(record.key)
+        gate.set()
+        await asyncio.gather(*channel._send_tasks)
+        assert websocket.sent_bytes == []
+        assert websocket.sent_strings == []
+    finally:
+        await channel.stop(supervisor)
+
+
+def test_thread_receive_policy_does_not_acquire_unknown_owner():
+    from meshagent.agents.process import ChannelParticipant, ParticipantInfo
+
+    supervisor = AgentSupervisor()
+    supervisor.set_thread_isolation("participant")
+    caller = _FakeParticipant(name="Owner", participant_id="owner-id")
+    record = ChannelParticipant(
+        channel_id=7, participant=ParticipantInfo.from_participant(caller)
+    )
+    supervisor._participants_by_client_id[record.key] = record
+    assert not supervisor.can_receive_thread_events(
+        channel_id=7, participant_id=caller.id, thread_id="unknown"
+    )
+    assert supervisor.thread_namespace(thread_id="unknown") is None
+    supervisor._thread_namespace_by_thread_id["known"] = "Owner"
+    assert supervisor.can_receive_thread_events(
+        channel_id=7, participant_id=caller.id, thread_id="known"
+    )
+    assert not supervisor.can_receive_thread_events(
+        channel_id=8, participant_id=caller.id, thread_id="known"
+    )
+
+
+@pytest.mark.asyncio
+async def test_isolated_replay_waits_for_queued_participant_registration():
+    owner = _FakeParticipant(name="Owner", participant_id="owner-id")
+    room = _FakeRoom(participants=[owner], messaging_enabled=True)
+    channel = MessagingChatChannel(room=room)
+    supervisor = _RecordingSupervisor()
+    supervisor.set_thread_isolation("participant")
+    supervisor._thread_namespace_by_thread_id["private-thread"] = "Owner"
+    await channel.start(supervisor)
+    try:
+        channel._event_buffer_by_thread["private-thread"] = [
+            {
+                "type": AGENT_EVENT_TEXT_CONTENT_DELTA,
+                "thread_id": "private-thread",
+                "turn_id": "turn-1",
+                "item_id": "item-1",
+                "text": "buffered",
+            }
+        ]
+        room.messaging.emit_message(
+            RoomMessage(
+                from_participant_id=owner.id,
+                type="agent-message",
+                message={
+                    "type": AGENT_MESSAGE_THREAD_OPEN,
+                    "thread_id": "private-thread",
+                    "load": False,
+                },
+            )
+        )
+        assert room.messaging.sent_messages == []
+        # Drain the same lifecycle/open order as the real supervisor queue.
+        for lifecycle in supervisor.lifecycle:
+            await supervisor._route(lifecycle)
+        await supervisor._route(supervisor.sent[-1])
+        assert [m["message"]["text"] for m in room.messaging.sent_messages] == [
+            "buffered"
+        ]
+    finally:
+        await channel.stop(supervisor)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoke", [False, True])
+async def test_loaded_history_rechecks_access_after_queued_websocket_send(revoke):
+    from meshagent.agents.process import (
+        ChannelParticipant,
+        ChatAgentProcess,
+        ParticipantInfo,
+    )
+
+    owner = _FakeParticipant(name="Owner", participant_id="owner-id")
+    channel = WebSocketChatChannel(room=_FakeRoom())
+    supervisor = _RecordingSupervisor()
+    supervisor.set_thread_isolation("participant")
+    await channel.start(supervisor)
+    websocket = _FakeWebSocket()
+    replay = None
+    gate = asyncio.Event()
+    try:
+        channel._register_connection(
+            connection=chat_channel_module._WebSocketChatConnection(
+                participant=owner, websocket=websocket
+            )
+        )
+        record = ChannelParticipant(
+            channel_id=channel.channel_id,
+            participant=ParticipantInfo.from_participant(owner),
+        )
+        supervisor._participants_by_client_id[record.key] = record
+        supervisor._thread_namespace_by_thread_id["private-thread"] = "Owner"
+        process = ChatAgentProcess(thread_id="private-thread")
+        process._agent_messages.append(
+            AgentTextContentDelta(
+                type=AGENT_EVENT_TEXT_CONTENT_DELTA,
+                thread_id="private-thread",
+                turn_id="turn-1",
+                item_id="text-1",
+                text="private history",
+            )
+        )
+        channel._send_tasks_by_participant_id[owner.id] = asyncio.create_task(
+            gate.wait()
+        )
+        replay = asyncio.create_task(
+            process.on_message(
+                Message(
+                    data=OpenThread(
+                        type=AGENT_MESSAGE_THREAD_OPEN,
+                        thread_id="private-thread",
+                        load=True,
+                    ),
+                    sender=owner,
+                    source=channel,
+                )
+            )
+        )
+        async with asyncio.timeout(2):
+            while not channel._send_tasks:
+                await asyncio.sleep(0)
+        if revoke:
+            supervisor._participants_by_client_id.pop(record.key)
+        gate.set()
+        await replay
+        if revoke:
+            assert websocket.sent_strings == []
+            assert websocket.sent_bytes == []
+        else:
+            messages = [
+                channel._encoding.decode(
+                    WSMessage(type=WSMsgType.BINARY, data=value, extra=None)
+                )
+                for value in websocket.sent_bytes
+            ]
+            assert [message.type for message in messages] == [
+                AGENT_EVENT_TEXT_CONTENT_DELTA,
+                "meshagent.agent.thread.loaded",
+            ]
+            assert messages[0].text == "private history"
+    finally:
+        gate.set()
+        if replay is not None:
+            await replay
+        await channel.stop(supervisor)
