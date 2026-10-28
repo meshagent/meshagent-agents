@@ -20,7 +20,7 @@ from meshagent.agents.messages import (
     TurnStart,
     TurnStarted,
 )
-from meshagent.agents.process import Message
+from meshagent.agents.process import AgentSupervisor, Message
 from meshagent.agents.toolkit_channel import ToolkitChannel
 from meshagent.api import Participant
 from meshagent.api.messaging import JsonContent, TextContent
@@ -48,8 +48,9 @@ class _FakeRoom:
         self.storage = _FakeStorage()
 
 
-class _RecordingSupervisor:
+class _RecordingSupervisor(AgentSupervisor):
     def __init__(self) -> None:
+        super().__init__()
         self.sent: list[Message] = []
 
     def send(self, message: Message) -> None:
@@ -301,3 +302,80 @@ async def test_toolkit_channel_auto_rejects_tool_approvals() -> None:
             await result_task
     finally:
         await channel.stop(supervisor)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_isolated_toolkit_creates_owned_thread_and_rejects_foreign_path_promptly():
+    from meshagent.agents.process_test import _ThreadCreatingSupervisor, _wait_for
+
+    supervisor = _ThreadCreatingSupervisor(thread_isolation="participant")
+    channel = ToolkitChannel(
+        room=_FakeRoom(), toolkit_name="assistant", thread_dir="/threads/tasks"
+    )
+    supervisor.add_channel(channel)
+    owner = _FakeParticipant(name="Same name", participant_id="owner")
+    attacker = _FakeParticipant(name="Same name", participant_id="attacker")
+    await supervisor.start()
+    task = None
+    try:
+        tool = channel.make_toolkit()
+        task = asyncio.create_task(
+            tool.invoke(
+                context=ToolContext(caller=owner),
+                name="run_assistant_task",
+                input=JsonContent(json={"prompt": "Plan the work"}),
+            )
+        )
+        await _wait_for(
+            lambda: (
+                len(supervisor.created_processes) == 1
+                and len(supervisor.created_processes[0].received) == 1
+            )
+        )
+        request = supervisor.created_processes[0].received[0]
+        assert (
+            await supervisor.thread_storage_repository.get_thread_owner(
+                path=request.data.thread_id
+            )
+            == "owner"
+        )
+        assert request.data.thread_id.startswith("/threads/tasks/Plan the work-")
+        await channel.on_message(
+            Message(
+                data=TurnStarted(
+                    type=AGENT_EVENT_TURN_STARTED,
+                    thread_id=request.data.thread_id,
+                    turn_id="turn",
+                    source_message_id=request.data.message_id,
+                )
+            )
+        )
+        await channel.on_message(
+            Message(
+                data=TurnEnded(
+                    type=AGENT_EVENT_TURN_ENDED,
+                    thread_id=request.data.thread_id,
+                    turn_id="turn",
+                    error=None,
+                )
+            )
+        )
+        result = await asyncio.wait_for(task, 1)
+        assert isinstance(result, TextContent)
+        for path in [request.data.thread_id, "legacy-private"]:
+            with pytest.raises(RoomException, match="thread is not available"):
+                await asyncio.wait_for(
+                    tool.invoke(
+                        context=ToolContext(caller=attacker),
+                        name="run_assistant_task",
+                        input=JsonContent(json={"prompt": "Read it", "path": path}),
+                    ),
+                    1,
+                )
+        assert len(supervisor.created_processes) == 1
+        assert not channel._pending_by_source_message_id
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await supervisor.stop()

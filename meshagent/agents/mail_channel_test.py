@@ -18,7 +18,7 @@ from meshagent.agents.messages import (
     TurnStart,
     TurnStarted,
 )
-from meshagent.agents.process import Message
+from meshagent.agents.process import AgentSupervisor, Message
 from meshagent.agents.thread_schema import thread_list_schema
 from meshagent.api import Participant
 from meshagent.api.messaging import FileContent
@@ -206,8 +206,9 @@ class _FakeRoom:
         self.is_closed = False
 
 
-class _RecordingSupervisor:
+class _RecordingSupervisor(AgentSupervisor):
     def __init__(self) -> None:
+        super().__init__()
         self.sent: list[Message] = []
 
     def send(self, message: Message) -> None:
@@ -827,3 +828,27 @@ async def test_mail_channel_receive_loop_exits_quietly_after_room_close(
         for record in caplog.records
         if record.name == "mail-channel" and record.levelno >= logging.ERROR
     ] == []
+
+
+@pytest.mark.asyncio
+async def test_isolated_mail_registers_fresh_thread_with_channel_principal():
+    room = _FakeRoom()
+    supervisor = _RecordingSupervisor()
+    supervisor.set_thread_isolation("participant")
+    channel = MailChannel(
+        room=room,
+        queue_name="mail",
+        email_address="assistant@example.com",
+        thread_dir="threads",
+    )
+    await channel.start(supervisor)
+    try:
+        message = {"id": "message-id", "from": "sender@example.com", "subject": "work"}
+        sender = channel._participant_for_message(message=message)
+        path = await channel._resolve_thread_id(message=message, sender=sender)
+        assert (
+            await supervisor.thread_storage_repository.get_thread_owner(path=path)
+            == sender.id
+        )
+    finally:
+        await channel.stop(supervisor)

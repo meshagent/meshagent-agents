@@ -7,7 +7,7 @@ import pytest
 
 from meshagent.agents.adapter import LLMAdapter
 from meshagent.agents.messages import TurnStart
-from meshagent.agents.process import Message
+from meshagent.agents.process import AgentSupervisor, Message
 from meshagent.agents.queue_channel import QueueChannel
 from meshagent.agents.thread_schema import thread_list_schema
 from meshagent.api import Participant
@@ -115,8 +115,9 @@ class _FakeRoom:
         self.is_closed = False
 
 
-class _RecordingSupervisor:
+class _RecordingSupervisor(AgentSupervisor):
     def __init__(self) -> None:
+        super().__init__()
         self.sent: list[Message] = []
 
     def send(self, message: Message) -> None:
@@ -412,9 +413,7 @@ async def test_queue_channel_default_new_indexes_new_threads_from_prompt() -> No
                 "schema": thread_list_schema,
             }
         ]
-        assert room.storage.exists_calls == [
-            ".threads/assistant/12345678-1234-5678-1234-567812345678.thread"
-        ]
+        assert room.storage.exists_calls == []
 
         assert len(supervisor.sent) == 1
         outbound = supervisor.sent[0]
@@ -490,3 +489,36 @@ async def test_queue_channel_receive_loop_exits_quietly_after_room_close(
         for record in caplog.records
         if record.name == "queue-channel" and record.levelno >= logging.ERROR
     ] == []
+
+
+@pytest.mark.asyncio
+async def test_isolated_queue_registers_new_paths_but_never_adopts_supplied_paths():
+    room = _FakeRoom()
+    supervisor = _RecordingSupervisor()
+    supervisor.set_thread_isolation("participant")
+    channel = QueueChannel(room=room, queue_name="work", thread_dir="threads")
+    await channel.start(supervisor)
+    try:
+        payload = {"prompt": "work", "sender_name": "sender"}
+        path = await channel._thread_id_from_payload(
+            payload=payload, thread_text="work"
+        )
+        owner = channel._sender_from_payload(payload=payload)
+        assert (
+            await supervisor.thread_storage_repository.get_thread_owner(path=path)
+            == owner.id
+        )
+        assert (
+            await channel._thread_id_from_payload(
+                payload={**payload, "path": "legacy-private"}, thread_text="work"
+            )
+            == "legacy-private"
+        )
+        assert (
+            await supervisor.thread_storage_repository.get_thread_owner(
+                path="legacy-private"
+            )
+            is None
+        )
+    finally:
+        await channel.stop(supervisor)

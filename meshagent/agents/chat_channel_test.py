@@ -662,9 +662,10 @@ def test_supervisor_get_turn_toolkits_has_single_chat_toolkit_with_websocket_and
 
 
 @pytest.mark.asyncio
-async def test_chat_channel_start_thread_message_allocates_thread_and_routes_turn() -> (
-    None
-):
+@pytest.mark.parametrize("isolation", ["global", "participant"])
+async def test_chat_channel_start_thread_message_allocates_thread_and_routes_turn(
+    isolation,
+) -> None:
     caller = _FakeParticipant(name="Jesse", participant_id="caller-id")
     sync = _FakeSync()
     room = _FakeRoom(
@@ -678,6 +679,7 @@ async def test_chat_channel_start_thread_message_allocates_thread_and_routes_tur
         thread_dir="/threads/chat",
     )
     supervisor = _RecordingSupervisor()
+    supervisor.set_thread_isolation(isolation)
 
     await channel.start(supervisor)
     try:
@@ -709,6 +711,13 @@ async def test_chat_channel_start_thread_message_allocates_thread_and_routes_tur
         assert response_payload["type"] == AGENT_EVENT_THREAD_STARTED
         assert response_payload["source_message_id"] == "start-thread-1"
         result_path = response_payload["thread_id"]
+        if isolation == "participant":
+            assert (
+                await supervisor.thread_storage_repository.get_thread_owner(
+                    path=result_path
+                )
+                == caller.id
+            )
         assert isinstance(result_path, str)
         _assert_uuid_thread_path(path=result_path, prefix="/threads/chat/")
         status_payload = room.messaging.sent_messages[1]["message"]

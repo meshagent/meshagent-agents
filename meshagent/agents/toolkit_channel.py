@@ -20,6 +20,7 @@ from .messages import (
     AGENT_EVENT_TOOL_CALL_APPROVAL_REQUESTED,
     AGENT_EVENT_TURN_ENDED,
     AGENT_EVENT_TURN_STARTED,
+    AGENT_EVENT_TURN_START_REJECTED,
     AGENT_MESSAGE_TOOL_CALL_REJECT,
     AGENT_MESSAGE_TURN_START,
     AgentTextContent,
@@ -31,6 +32,7 @@ from .messages import (
     TurnEnded,
     TurnStart,
     TurnStarted,
+    TurnStartRejected,
 )
 from .process import Channel, Message
 from .threaded_channel import ThreadedChannel
@@ -84,6 +86,7 @@ class ToolkitChannel(Channel):
     def handles(self, message: Message) -> bool:
         return message.data.type in {
             AGENT_EVENT_TURN_STARTED,
+            AGENT_EVENT_TURN_START_REJECTED,
             AGENT_EVENT_TURN_ENDED,
             AGENT_EVENT_TEXT_CONTENT_STARTED,
             AGENT_EVENT_TEXT_CONTENT_DELTA,
@@ -111,6 +114,14 @@ class ToolkitChannel(Channel):
 
     async def on_message(self, message: Message) -> None:
         data = message.data
+
+        if isinstance(data, TurnStartRejected):
+            pending = self._pending_by_source_message_id.pop(
+                data.source_message_id, None
+            )
+            if pending is not None and not pending.future.done():
+                pending.future.set_exception(RoomException(data.error.message))
+            return
 
         if isinstance(data, TurnStarted):
             pending = self._pending_by_source_message_id.pop(
@@ -291,6 +302,13 @@ class ToolkitChannel(Channel):
             thread_name=self._fallback_thread_name(prompt=prompt),
             thread_dir=self._get_thread_dir(),
         )
+        if (
+            self.supervisor is not None
+            and self.supervisor.thread_isolation == "participant"
+        ):
+            # A name/exists check is not a creation guarantee. Isolated fresh
+            # paths contain a server-generated nonce and can never adopt history.
+            return base_path.removesuffix(".thread") + f"-{uuid.uuid4()}.thread"
         return await self._next_available_thread_path(base_path=base_path)
 
     def _response_text(self, *, pending: _PendingToolkitTurn) -> str:
@@ -371,6 +389,12 @@ class ToolkitChannel(Channel):
                     path=path,
                     thread_id=thread_id,
                 )
+                if not (path and path.strip()) and not (
+                    thread_id and thread_id.strip()
+                ):
+                    await outer.supervisor.register_new_thread(
+                        thread_id=resolved_thread_id, sender=sender
+                    )
                 turn_start = TurnStart(
                     type=AGENT_MESSAGE_TURN_START,
                     thread_id=resolved_thread_id,
