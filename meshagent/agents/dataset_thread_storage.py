@@ -609,6 +609,22 @@ class DatasetThreadStorage(ThreadStorage):
         datasets = self._client
         thread_dir = self._thread_dir_or_raise()
         table_name, namespace = self._thread_list_table(thread_dir=thread_dir)
+        if delete_storage:
+            normalized_path = _normalize_dataset_thread_storage_path(path=path)
+            path_parts = _normalize_path_parts(path=normalized_path.table_path)
+            thread_table = path_parts[-1]
+            thread_namespace = path_parts[:-1] if len(path_parts) > 1 else None
+            if (
+                thread_namespace != namespace
+                or thread_table == table_name
+                or any(
+                    part in (".", "..") or "\\" in part or "\0" in part
+                    for part in path_parts
+                )
+            ):
+                raise ValueError(
+                    "dataset deletion requires an owned thread in the configured repository"
+                )
         await self._ensure_thread_list_table(client=datasets, thread_dir=thread_dir)
         await datasets.delete(
             table=table_name,
@@ -616,10 +632,6 @@ class DatasetThreadStorage(ThreadStorage):
             where=f"path = {_dataset_sql_string_literal(path)}",
         )
         if delete_storage:
-            normalized_path = _normalize_dataset_thread_storage_path(path=path)
-            path_parts = _normalize_path_parts(path=normalized_path.table_path)
-            thread_table = path_parts[-1]
-            thread_namespace = path_parts[:-1] if len(path_parts) > 1 else None
             await datasets.drop_table(
                 name=thread_table,
                 namespace=thread_namespace,
