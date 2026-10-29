@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from meshagent.api.bounded_regex import matching_indices_async
+
 import asyncio
 import base64
 import contextlib
@@ -3066,7 +3068,7 @@ class DatasetThreadStorage(ThreadStorage):
         name="grep_current_thread",
         description="search the current thread for text, includes messages outside the current context window",
     )
-    def grep_tool(
+    async def grep_tool(
         self,
         *,
         pattern: str,
@@ -3077,17 +3079,18 @@ class DatasetThreadStorage(ThreadStorage):
         del messages_before
         del messages_after
         flags = re.IGNORECASE if ignore_case else 0
-        matches = [
-            row
-            for row in self._rows
-            if re.search(pattern, self._format_row_for_search(row=row), flags)
-            is not None
-        ]
+        texts: list[str] = []
+
+        def search_texts():
+            for row in self._rows:
+                text = self._format_row_for_search(row=row)
+                texts.append(text)
+                yield text
+
+        matches = await matching_indices_async(pattern, search_texts(), flags)
         if len(matches) == 0:
             return "no messages were found with the specified pattern"
-        return "matching messages:\n" + "\n".join(
-            self._format_row_for_search(row=row) for row in matches
-        )
+        return "matching messages:\n" + "\n".join(texts[index] for index in matches)
 
     @staticmethod
     def _format_row_for_search(*, row: _StoredThreadRow) -> str:
