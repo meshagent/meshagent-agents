@@ -4218,7 +4218,7 @@ async def test_agent_supervisor_participant_isolation_sends_thread_lifecycle_eve
         id="participant-1",
         attributes={"name": "participant"},
     )
-    same_participant_other_tab = RemoteParticipant(
+    same_name_attacker = RemoteParticipant(
         id="participant-2",
         attributes={"name": "participant"},
     )
@@ -4230,7 +4230,7 @@ async def test_agent_supervisor_participant_isolation_sends_thread_lifecycle_eve
     await supervisor.start()
 
     try:
-        for participant in [sender, same_participant_other_tab, different_participant]:
+        for participant in [sender, same_name_attacker, different_participant]:
             await supervisor.route(
                 Message(
                     data=ParticipantConnect(
@@ -4241,7 +4241,7 @@ async def test_agent_supervisor_participant_isolation_sends_thread_lifecycle_eve
                 )
             )
 
-        for participant in [sender, same_participant_other_tab, different_participant]:
+        for participant in [sender, same_name_attacker, different_participant]:
             await supervisor.route(
                 Message(
                     data=WatchThreads(type=AGENT_MESSAGE_THREAD_WATCH),
@@ -4262,7 +4262,7 @@ async def test_agent_supervisor_participant_isolation_sends_thread_lifecycle_eve
             lambda: any(
                 isinstance(payload, ThreadCreated)
                 for payload in channel.direct_payloads_by_participant_id.get(
-                    same_participant_other_tab.id, []
+                    sender.id, []
                 )
             )
         )
@@ -4316,16 +4316,12 @@ async def test_agent_supervisor_participant_isolation_sends_thread_lifecycle_eve
         ]
         mirrored_direct_payloads = [
             payload
-            for payload in channel.direct_payloads_by_participant_id[
-                same_participant_other_tab.id
-            ]
+            for payload in channel.direct_payloads_by_participant_id.get(
+                same_name_attacker.id, []
+            )
             if isinstance(payload, (ThreadCreated, ThreadUpdated, ThreadDeleted))
         ]
-        assert [type(payload) for payload in mirrored_direct_payloads] == [
-            ThreadCreated,
-            ThreadUpdated,
-            ThreadDeleted,
-        ]
+        assert mirrored_direct_payloads == []
         assert [
             payload
             for payload in channel.direct_payloads_by_participant_id.get(
@@ -4806,6 +4802,10 @@ async def test_agent_supervisor_participant_isolation_rejects_other_participant_
     first_client = _ThreadParticipant(name="First", participant_id="client-1")
     second_client = _ThreadParticipant(name="Second", participant_id="client-2")
 
+    await supervisor.thread_storage_repository.claim_thread_owner(
+        path="/threads/private",
+        owner_id=first_client.id,
+    )
     await supervisor.start()
     try:
         await supervisor.route(
@@ -4818,7 +4818,7 @@ async def test_agent_supervisor_participant_isolation_rejects_other_participant_
                 ),
             )
         )
-        assert supervisor.thread_namespace(thread_id="/threads/private") == "First"
+        assert supervisor.thread_namespace(thread_id="/threads/private") == "client-1"
         assert len(supervisor.created_processes) == 1
         process = supervisor.created_processes[0]
         await _wait_for(lambda: len(process.received) == 1)
@@ -4896,6 +4896,10 @@ async def test_agent_supervisor_participant_isolation_blocks_open_from_other_par
     first_client = _ThreadParticipant(name="First", participant_id="client-1")
     second_client = _ThreadParticipant(name="Second", participant_id="client-2")
 
+    await supervisor.thread_storage_repository.claim_thread_owner(
+        path="/threads/private",
+        owner_id=first_client.id,
+    )
     await supervisor.start()
     try:
         await supervisor.route(
@@ -4907,7 +4911,7 @@ async def test_agent_supervisor_participant_isolation_blocks_open_from_other_par
                 ),
             )
         )
-        assert supervisor.thread_namespace(thread_id="/threads/private") == "First"
+        assert supervisor.thread_namespace(thread_id="/threads/private") == "client-1"
         assert len(supervisor.created_processes) == 1
         process = supervisor.created_processes[0]
         await _wait_for(lambda: len(process.received) == 1)

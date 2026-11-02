@@ -106,6 +106,12 @@ async def allocate_thread_path(
 
 
 class ThreadStorageRepository(Protocol):
+    async def get_thread_owner(self, *, path: str) -> str | None: ...
+
+    async def claim_thread_owner(self, *, path: str, owner_id: str) -> None:
+        """Persist a new immutable owner; reject every previously claimed path."""
+        ...
+
     @property
     def scheme(self) -> str: ...
 
@@ -152,6 +158,17 @@ class ThreadStorageRepository(Protocol):
 
 
 class NoopThreadStorageRepository:
+    def __init__(self) -> None:
+        self._owners: dict[str, str] = {}
+
+    async def get_thread_owner(self, *, path: str) -> str | None:
+        return self._owners.get(path)
+
+    async def claim_thread_owner(self, *, path: str, owner_id: str) -> None:
+        if not owner_id or path in self._owners:
+            raise ValueError("thread ownership cannot be reassigned")
+        self._owners[path] = owner_id
+
     @property
     def scheme(self) -> str:
         return "none"
@@ -257,6 +274,14 @@ def thread_storage_scheme_for_path(path: str) -> str | None:
 
 
 class MultiThreadStorageRepository:
+    async def get_thread_owner(self, *, path: str) -> str | None:
+        repository = await self._repository_for_path(path)
+        return await repository.get_thread_owner(path=path)
+
+    async def claim_thread_owner(self, *, path: str, owner_id: str) -> None:
+        repository = await self._repository_for_path(path)
+        await repository.claim_thread_owner(path=path, owner_id=owner_id)
+
     def __init__(
         self,
         *,

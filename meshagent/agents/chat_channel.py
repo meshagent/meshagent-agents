@@ -758,6 +758,24 @@ class BaseChatChannel(ThreadedChannel):
             return
 
         path = await self._new_thread_path()
+        try:
+            await self.supervisor.register_new_thread(thread_id=path, sender=sender)
+        except Exception:
+            logger.exception("failed to persist new thread ownership")
+            self._send_agent_payload_nowait(
+                participant=sender,
+                payload=TurnStartRejected(
+                    type=AGENT_EVENT_TURN_START_REJECTED,
+                    thread_id="",
+                    source_message_id=start_thread.message_id,
+                    error=AgentError(
+                        message="failed to create isolated thread",
+                        code="thread_process_creation_failed",
+                    ),
+                ).model_dump(mode="json"),
+            )
+            return
+
         content = start_thread.content
         if content is None:
             realtime_connection = None

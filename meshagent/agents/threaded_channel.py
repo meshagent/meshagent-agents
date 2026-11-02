@@ -740,5 +740,9 @@ class ThreadedChannel(Channel):
             on_behalf_of=on_behalf_of,
         )
         path = await self._new_thread_path()
+        if self.supervisor is not None:
+            await self.supervisor.register_new_thread(
+                thread_id=path, sender=on_behalf_of
+            )
         self.bump_thread(path=path, name=friendly_name)
         return path, friendly_name

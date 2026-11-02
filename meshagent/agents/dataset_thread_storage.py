@@ -105,6 +105,7 @@ from .thread_storage import (
 
 if TYPE_CHECKING:
     from .adapter import LLMAdapter
+    from .dataset_thread_ownership import DatasetThreadOwnership
     from meshagent.api.room_server_client import DatasetTableStats, DatasetsClient
 
 logger = logging.getLogger("agent.dataset_thread_storage")
@@ -431,6 +432,20 @@ class _ActiveImageGeneration:
 
 
 class DatasetThreadStorage(ThreadStorage):
+    def _ownership_repository(self) -> DatasetThreadOwnership:
+        from .dataset_thread_ownership import DatasetThreadOwnership
+
+        _, namespace = self._thread_list_table(thread_dir=self._thread_dir_or_raise())
+        return DatasetThreadOwnership(client=self._client, namespace=namespace or [])
+
+    async def get_thread_owner(self, *, path: str) -> str | None:
+        return await self._ownership_repository().get_thread_owner(path=path)
+
+    async def claim_thread_owner(self, *, path: str, owner_id: str) -> None:
+        await self._ownership_repository().claim_thread_owner(
+            path=path, owner_id=owner_id
+        )
+
     @property
     def scheme(self) -> str:
         return "dataset"

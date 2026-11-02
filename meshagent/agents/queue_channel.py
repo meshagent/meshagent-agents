@@ -393,6 +393,7 @@ class QueueChannel(ThreadedChannel):
 
         path, _ = await self.new_thread(
             message_text=thread_text,
+            on_behalf_of=self._sender_from_payload(payload=payload),
         )
         return path
 
