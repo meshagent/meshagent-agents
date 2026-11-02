@@ -239,6 +239,29 @@ class TurnStart(AgentThreadMessage):
     llm_authorization: LLMAuthorization | None = None
 
 
+def _scrub_mcp_server_credentials(server: dict[str, Any]) -> dict[str, Any]:
+    stored = dict(server)
+    stored.pop("authorization", None)
+    headers = stored.get("headers")
+    if isinstance(headers, dict):
+        stored["headers"] = {
+            key: value
+            for key, value in headers.items()
+            if not isinstance(key, str) or key.lower() != "authorization"
+        }
+    elif isinstance(headers, list):
+        stored["headers"] = [
+            header
+            for header in headers
+            if not (
+                isinstance(header, dict)
+                and isinstance(header.get("name"), str)
+                and header["name"].lower() == "authorization"
+            )
+        ]
+    return stored
+
+
 def scrub_agent_message_for_storage(message: AgentMessage) -> AgentMessage:
     if not isinstance(message, (StartThread, TurnStart)):
         return message
@@ -250,9 +273,8 @@ def scrub_agent_message_for_storage(message: AgentMessage) -> AgentMessage:
     if message.mcp is not None:
         servers = []
         for server in message.mcp.servers:
-            stored_server = dict(server)
-            if "authorization" in stored_server:
-                stored_server.pop("authorization")
+            stored_server = _scrub_mcp_server_credentials(server)
+            if stored_server != server:
                 changed = True
             servers.append(stored_server)
         if changed:
@@ -261,23 +283,19 @@ def scrub_agent_message_for_storage(message: AgentMessage) -> AgentMessage:
     if message.toolkits is not None and "mcp" in message.toolkits:
         mcp_toolkit = message.toolkits["mcp"]
         client_options = mcp_toolkit.client_options
-        if isinstance(client_options, dict) and isinstance(
-            client_options.get("servers"), list
-        ):
-            servers = []
-            toolkits_changed = False
-            for server in client_options["servers"]:
-                if not isinstance(server, dict):
-                    servers.append(server)
-                    continue
-                stored_server = dict(server)
-                if "authorization" in stored_server:
-                    stored_server.pop("authorization")
-                    toolkits_changed = True
-                servers.append(stored_server)
-            if toolkits_changed:
-                updated_client_options = dict(client_options)
-                updated_client_options["servers"] = servers
+        if isinstance(client_options, dict):
+            updated_client_options = dict(client_options)
+            # This legacy options object also contains a live proxy API key.
+            # Remove the optional object so stored options remain valid without it.
+            updated_client_options.pop("meshagent_proxy_config", None)
+            if isinstance(client_options.get("servers"), list):
+                updated_client_options["servers"] = [
+                    _scrub_mcp_server_credentials(server)
+                    if isinstance(server, dict)
+                    else server
+                    for server in client_options["servers"]
+                ]
+            if updated_client_options != client_options:
                 updated_toolkits = dict(message.toolkits)
                 updated_toolkits["mcp"] = mcp_toolkit.model_copy(
                     update={"client_options": updated_client_options},
