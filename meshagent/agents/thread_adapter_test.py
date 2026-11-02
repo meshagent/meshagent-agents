@@ -344,7 +344,7 @@ class _FakeElement:
     def delete(self) -> None:
         self._children.clear()
 
-    def grep(
+    async def grep_async(
         self,
         pattern: str,
         *,

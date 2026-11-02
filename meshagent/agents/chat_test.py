@@ -953,7 +953,9 @@ async def test_list_threads_sorts_by_modified_desc_and_supports_offset_limit() -
 
 
 @pytest.mark.asyncio
-async def test_grep_thread_list_finds_matches_and_mentions_read_file() -> None:
+async def test_grep_thread_list_finds_matches_and_mentions_read_file(
+    monkeypatch,
+) -> None:
     adapter = _CaptureChatAdapter()
     bot = ChatBot(llm_adapter=adapter, thread_dir="custom")
     room = _FakeRoom()
@@ -995,6 +997,28 @@ async def test_grep_thread_list_finds_matches_and_mentions_read_file() -> None:
     assert result.json["ignore_case"] is True
     assert [entry["name"] for entry in result.json["threads"]] == ["Release Plan"]
     assert "Use read_file with a thread path" in result.json["read_file_hint"]
+
+    from meshagent.api import bounded_regex
+    from meshagent.api.bounded_regex import RegexLimitError
+
+    monkeypatch.setattr(bounded_regex, "_TIMEOUT_SECONDS", 0.25)
+    doc.root.append_child(
+        tag_name="thread",
+        attributes={
+            "name": "a" * 128 + "!",
+            "path": "custom/large.thread",
+            "created_at": "2024-01-01T00:00:00Z",
+            "modified_at": "2025-01-01T00:00:00Z",
+        },
+    )
+    with pytest.raises(RegexLimitError, match="time limit"):
+        await grep_tool.execute(context=context, pattern=r"(a+)+$", ignore_case=False)
+    invalid = await grep_tool.execute(context=context, pattern="[", ignore_case=False)
+    assert invalid.json["error"] == "invalid_regex_pattern"
+    recovered = await grep_tool.execute(
+        context=context, pattern="release", ignore_case=True
+    )
+    assert recovered.json["total_matches"] == 1
 
 
 @pytest.mark.asyncio

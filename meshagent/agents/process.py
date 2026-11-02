@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from meshagent.api.bounded_regex import matching_indices_async
+
 import asyncio
 import contextlib
 import json
@@ -1900,9 +1902,24 @@ class AgentSupervisor:
                     }
                 )
 
+            page = await outer.list_threads(
+                list_threads=ListThreads(
+                    type=AGENT_MESSAGE_THREAD_LIST,
+                    limit=200,
+                    offset=0,
+                ),
+                sender=context.on_behalf_of or context.caller,
+            )
             flags = re.IGNORECASE if ignore_case else 0
             try:
-                matcher = re.compile(needle, flags)
+                indices = await matching_indices_async(
+                    needle,
+                    (
+                        f"{entry.name}\n{entry.path}\n{entry.created_at}\n{entry.modified_at}"
+                        for entry in page.threads
+                    ),
+                    flags,
+                )
             except re.error as ex:
                 return JsonContent(
                     json={
@@ -1916,22 +1933,7 @@ class AgentSupervisor:
                     }
                 )
 
-            matches: list[dict[str, str]] = []
-            page = await outer.list_threads(
-                list_threads=ListThreads(
-                    type=AGENT_MESSAGE_THREAD_LIST,
-                    limit=200,
-                    offset=0,
-                ),
-                sender=context.on_behalf_of or context.caller,
-            )
-            for entry in page.threads:
-                haystack = (
-                    f"{entry.name}\n{entry.path}\n"
-                    f"{entry.created_at}\n{entry.modified_at}"
-                )
-                if matcher.search(haystack) is not None:
-                    matches.append(to_json_entry(entry))
+            matches = [to_json_entry(page.threads[index]) for index in indices]
 
             if len(matches) == 0:
                 return JsonContent(
