@@ -11,4 +11,6 @@ class WebParticipant(RemoteParticipant):
             role="user",
             attributes=attributes,
             online=True,
+            authenticated_identity=participant.authenticated_identity,
+            authenticated_room_name=participant.authenticated_room_name,
         )

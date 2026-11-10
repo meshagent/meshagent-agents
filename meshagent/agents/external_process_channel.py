@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 import msgpack
 
 from meshagent.api import Participant
+from meshagent.api.participant import AuthenticatedIdentity
 
 from .messages import AgentMessage, parse_agent_message
 from .process import Channel, Message
@@ -163,7 +164,23 @@ class ExternalProcessChannel(Channel):
             raise ValueError("external channel sender id must be a non-empty string")
         if not isinstance(attributes, dict):
             raise ValueError("external channel sender attributes must be an object")
-        return Participant(id=participant_id, attributes=attributes)
+        raw_identity = value.get("authenticated_identity")
+        identity = (
+            AuthenticatedIdentity.model_validate(raw_identity)
+            if raw_identity is not None
+            else None
+        )
+        room_name = value.get("authenticated_room_name")
+        if room_name is not None and (
+            not isinstance(room_name, str) or not room_name.strip()
+        ):
+            raise ValueError("external channel authenticated room must be non-empty")
+        return Participant(
+            id=participant_id,
+            attributes=attributes,
+            authenticated_identity=identity,
+            authenticated_room_name=room_name,
+        )
 
     @staticmethod
     def _message_to_wire(message: Message) -> dict[str, Any]:
@@ -175,6 +192,13 @@ class ExternalProcessChannel(Channel):
                 "id": message.sender.id,
                 "attributes": message.sender.attributes,
             }
+            if message.sender.authenticated_identity is not None:
+                wire["sender"]["authenticated_identity"] = (
+                    message.sender.authenticated_identity.model_dump()
+                )
+                wire["sender"]["authenticated_room_name"] = (
+                    message.sender.authenticated_room_name
+                )
         if message.to_participant_id is not None:
             wire["to_participant_id"] = message.to_participant_id
         return wire
