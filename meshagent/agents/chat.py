@@ -1,4 +1,3 @@
-from meshagent.api.bounded_regex import matching_indices_async
 from dataclasses import dataclass, field
 from abc import ABC, abstractmethod
 from meshagent.agents.agent import SingleRoomAgent, AgentSessionContext
@@ -1727,9 +1726,7 @@ class ChatBotBase(SingleRoomAgent, ABC):
             name="grep_thread_list",
             description="searches the thread list for matching thread names and paths. Use read_file with a thread path to read that thread's contents.",
         )
-        async def grep_thread_list(
-            *, pattern: str, ignore_case: bool = True
-        ) -> JsonContent:
+        def grep_thread_list(*, pattern: str, ignore_case: bool = True) -> JsonContent:
             if outer._thread_list_dir() is None:
                 return JsonContent(
                     json={
@@ -1755,19 +1752,9 @@ class ChatBotBase(SingleRoomAgent, ABC):
                     }
                 )
 
-            entries = outer._sorted_thread_list_entries()
-
-            def search_texts():
-                for entry in entries:
-                    name = entry.get_attribute("name")
-                    path = entry.get_attribute("path")
-                    created_at = entry.get_attribute("created_at")
-                    modified_at = entry.get_attribute("modified_at")
-                    yield f"{name}\n{path}\n{created_at}\n{modified_at}"
-
             flags = re.IGNORECASE if ignore_case else 0
             try:
-                indices = await matching_indices_async(needle, search_texts(), flags)
+                matcher = re.compile(needle, flags)
             except re.error as ex:
                 return JsonContent(
                     json={
@@ -1781,7 +1768,16 @@ class ChatBotBase(SingleRoomAgent, ABC):
                     }
                 )
 
-            matches = [to_json_entry(entries[index]) for index in indices]
+            matches: list[dict[str, str]] = []
+            for entry in outer._sorted_thread_list_entries():
+                name = entry.get_attribute("name")
+                path = entry.get_attribute("path")
+                created_at = entry.get_attribute("created_at")
+                modified_at = entry.get_attribute("modified_at")
+                haystack = f"{name}\n{path}\n{created_at}\n{modified_at}"
+                if matcher.search(haystack) is None:
+                    continue
+                matches.append(to_json_entry(entry))
 
             if len(matches) == 0:
                 return JsonContent(

@@ -255,7 +255,7 @@ class ThreadAdapter(ABC):
         name="grep_current_thread",
         description="search the current thread for text, includes messages outside the current context window",
     )
-    async def grep_tool(
+    def grep_tool(
         self,
         *,
         pattern: str,
@@ -266,7 +266,7 @@ class ThreadAdapter(ABC):
         messages = self._thread.root.get_children_by_tag_name("messages")[0]
         elements = [
             item
-            for item in await messages.grep_async(
+            for item in messages.grep(
                 pattern,
                 ignore_case=ignore_case,
                 before=messages_before,

@@ -18,10 +18,6 @@ from meshagent.agents.agent_event_reader import (
 )
 from meshagent.agents.context import AgentSessionContext, SessionUsage
 from meshagent.agents.dataset_thread_storage import DatasetThreadStorage
-from meshagent.agents.dataset_thread_storage import _StoredThreadRow
-from meshagent.api import bounded_regex
-from meshagent.api.bounded_regex import RegexLimitError
-from meshagent.tools import ToolContext
 from meshagent.agents.images_dataset import ImagesDataset
 from meshagent.agents.messages import (
     AGENT_EVENT_CONTEXT_COMPACTED,
@@ -88,42 +84,6 @@ from meshagent.agents.messages import (
 )
 from meshagent.api import DatasetJson, DatasetTableStats, Participant, RoomException
 from meshagent.api.messaging import BinaryContent, JsonContent, TextContent
-
-
-@pytest.mark.asyncio
-async def test_dataset_grep_bounds_matching_and_recovers(monkeypatch):
-    monkeypatch.setattr(bounded_regex, "_TIMEOUT_SECONDS", 0.25)
-    storage = DatasetThreadStorage(room=_FakeRoom(), path="dataset://threads/grep")
-    storage._rows = [
-        _StoredThreadRow(
-            turn_id=None,
-            item_id="message-1",
-            message_type=None,
-            sequence=0,
-            timestamp="2026-01-01T00:00:00Z",
-            data={"kind": "text", "role": "user", "text": "a" * 128 + "!"},
-        )
-    ]
-    arguments = {
-        "pattern": r"(a+)+$",
-        "ignore_case": False,
-        "messages_before": 0,
-        "messages_after": 0,
-    }
-    toolkit = storage.make_toolkit()
-    context = ToolContext(caller=object())
-    with pytest.raises(RegexLimitError, match="time limit"):
-        await toolkit.invoke(
-            context=context,
-            name="grep_current_thread",
-            input=JsonContent(json=arguments),
-        )
-    arguments["pattern"] = "!$"
-    result = await toolkit.invoke(
-        context=context, name="grep_current_thread", input=JsonContent(json=arguments)
-    )
-    assert isinstance(result, TextContent)
-    assert result.text.startswith("matching messages:\nuser at ")
 
 
 class _FakeDatasets:
