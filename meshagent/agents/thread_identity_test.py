@@ -106,22 +106,12 @@ async def test_account_retains_thread_access_after_reconnect_and_restart(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "changes",
-    [
-        {"subject": "bob"},
-        {"kind": "service_account"},
-        {"project": "other"},
-        {"room": "other"},
-    ],
-)
-async def test_other_accounts_projects_rooms_and_subject_types_remain_isolated(
-    repository_factory, changes
-):
+@pytest.mark.parametrize("kind", ["user", "service_account"])
+async def test_other_accounts_remain_isolated(repository_factory, kind):
     supervisor = _supervisor(repository_factory())
     first = _authenticated("connection-1")
     await supervisor.register_new_thread(thread_id="legacy-private", sender=first)
-    other = _authenticated("connection-2", **changes)
+    other = _authenticated("connection-2", subject="bob", kind=kind)
     record = ChannelParticipant(
         channel_id=1, participant=ParticipantInfo.from_participant(other)
     )
@@ -143,10 +133,56 @@ async def test_other_accounts_projects_rooms_and_subject_types_remain_isolated(
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"kind": "service_account"},
+        {"project": "other-authorized-project"},
+        {"room": "other-authorized-room"},
+    ],
+)
+async def test_ownership_uses_only_the_verified_account_id(repository_factory, changes):
+    supervisor = _supervisor(repository_factory())
+    first = _authenticated("connection-1")
+    await supervisor.register_new_thread(thread_id="legacy-private", sender=first)
+    # These participants have already passed transport authentication and
+    # room/project authorization. That context is not an ownership component.
+    reconnect = _authenticated("connection-2", **changes)
+    assert thread_owner_key(reconnect) == thread_owner_key(first)
+    error = await supervisor._ensure_thread_access_for_message(
+        thread_id="legacy-private",
+        message=Message(
+            sender=reconnect,
+            data=OpenThread(type=AGENT_MESSAGE_THREAD_OPEN, thread_id="legacy-private"),
+        ),
+    )
+    assert error is None
+    page = await supervisor.list_threads(
+        list_threads=ListThreads(type=AGENT_MESSAGE_THREAD_LIST), sender=reconnect
+    )
+    assert [entry.path for entry in page.threads] == ["legacy-private"]
+    record = ChannelParticipant(
+        channel_id=1, participant=ParticipantInfo.from_participant(reconnect)
+    )
+    supervisor._participants_by_client_id[record.key] = record
+    assert supervisor.can_receive_thread_events(
+        channel_id=1, participant_id=reconnect.id, thread_id="legacy-private"
+    )
+
+
+@pytest.mark.parametrize("room", [None, "", " "])
+def test_account_ownership_still_requires_authenticated_room_context(room):
+    owner = _authenticated("connection-1")
+    incomplete = _authenticated("connection-2", room=room)
+    assert thread_owner_key(incomplete) == "connection-2"
+    assert not participant_owns_thread(incomplete, thread_owner_key(owner))
+
+
 def test_mutable_attributes_and_raw_participant_ids_cannot_claim_account_ownership():
     owner = _authenticated("connection-1")
     key = thread_owner_key(owner)
-    for raw_id in ["connection-2", key]:
+    for raw_id in ["connection-2", owner.authenticated_identity.subject_id, key]:
         forged = Participant(
             id=raw_id,
             attributes={

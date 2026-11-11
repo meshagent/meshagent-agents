@@ -1,7 +1,6 @@
 """Thread ownership keys from authenticated account context."""
 
 import hashlib
-import json
 import re
 
 from meshagent.api import Participant
@@ -16,15 +15,10 @@ def thread_owner_key(participant: Participant | None) -> str | None:
     identity = participant.authenticated_identity
     room_name = participant.authenticated_room_name
     if identity is not None and isinstance(room_name, str) and room_name.strip():
-        components = [
-            identity.project_id,
-            room_name,
-            identity.subject_type,
-            identity.subject_id,
-        ]
-        digest = hashlib.sha256(
-            json.dumps(components, separators=(",", ":"), ensure_ascii=True).encode()
-        ).hexdigest()
+        # Room/project authorization is enforced by the trusted authenticator.
+        # Only the account ID determines ownership. Keep the opaque encoding
+        # safe for storage namespaces and distinct from raw connection IDs.
+        digest = hashlib.sha256(identity.subject_id.encode()).hexdigest()
         return _ACCOUNT_PREFIX + digest
     # Caller-selected connection IDs must not impersonate account keys.
     if _ACCOUNT_KEY.fullmatch(participant.id):
