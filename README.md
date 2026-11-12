@@ -6,19 +6,6 @@ The ``meshagent.agents`` package provides higher-level agent classes that orches
 
 Note that agents use LLMAdapters and ToolResponseAdapters to translate between language model calls and tool executions. They also use the ServiceHost to run. 
 
-### Realtime audio and LLM delegation
-
-When `LLMAgentProcess` uses `llm_delegation="required"`, realtime audio must use
-`turn_detection="none"`. Send audio chunks and a commit, then an authorized
-`TurnStart` for the same turn ID. Audio is buffered locally until that turn runs
-with its delegation token. Missing or expired authorization rejects the turn.
-
-Automatic realtime audio (`turn_detection="automatic"`) is supported only with
-optional delegation. With required delegation, audio chunks and commits are
-rejected before creating or starting a provider session, even when an existing
-context holds a token from another turn. Audio messages do not carry per-turn
-authorization, so they cannot authorize provider-detected turns.
-
 ### Agent
 The ``Agent`` base class handles static info such as the agent name, description, and requirements. This class is not used directly, but is the foundation for specialized agents. 
 
