@@ -1,3 +1,24 @@
+## [0.58.1]
+- Managed Agent route specifications now support IAP-protected file content, and route creation and update commands accept IAP protection for agent-backed file routes.
+- Added LLM usage extraction and pricing for OpenAI web search, Anthropic web search, and Grok search, X, file, and document tools.
+- Added nested cumulative streaming usage handling and support for incomplete OpenAI Responses events.
+
+## [0.58.0]
+- Stability
+
+## [0.57.2]
+- Daily storage pricing now uses a prorated rate of $0.05 per GiB-month over a 30-day month.
+
+## [0.57.1]
+- Added optional ETag matching to Python file uploads, including validation that the ETag is non-empty.
+- Added pricing and long-context support for GPT-6.1 Terra, GPT-6.2 Astra/Sol, Claude Fable/Mythos 5.2, and Claude Haiku 5.5.
+- Added temporary GPT-6.2 ultrafast promotional pricing through March 1, 2027.
+
+## [0.57.0]
+- Added typed Python models and client methods for room storage connections, including provider-specific configuration, credential validation, anonymous access, secure credential redaction, and path validation.
+- Added Python SDK support for registering existing external Lance datasets as read-only room tables.
+- Added CLI commands to list, create, update, and delete room storage connections and register external datasets.
+
 ## [0.56.2]
 - Breaking change: the Python effective-access method now requires a roles list and sends roles separately from capability relations.
 - Deployment-room discovery now supplies requested roles explicitly when checking administrative access.
