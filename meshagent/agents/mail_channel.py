@@ -384,7 +384,9 @@ class MailChannel(ThreadedChannel):
             )
             return
 
+        sender = self._participant_for_message(message=parsed_message)
         thread_id = await self._resolve_thread_id(
+            sender=sender,
             message=parsed_message,
             attachments=attachment_names,
         )
@@ -411,7 +413,7 @@ class MailChannel(ThreadedChannel):
             )
         )
         self.emit(
-            sender=self._participant_for_message(message=saved_message),
+            sender=sender,
             payload=turn_start,
         )
 
@@ -486,6 +488,7 @@ class MailChannel(ThreadedChannel):
         *,
         message: dict[str, Any],
         attachments: list[str] | None = None,
+        sender: Participant | None = None,
     ) -> str:
         in_reply_to = message.get("in_reply_to")
         if isinstance(in_reply_to, str) and in_reply_to.strip() != "":
@@ -498,6 +501,7 @@ class MailChannel(ThreadedChannel):
         path, _ = await self.new_thread(
             message_text=self._thread_name_message_text(message=message),
             attachments=attachments,
+            on_behalf_of=sender or self._participant_for_message(message=message),
         )
         return path
 
@@ -517,6 +521,14 @@ class MailChannel(ThreadedChannel):
         email_message = message_from_bytes(content, policy=default)
         queued_message = message_to_json(message=email_message, role=role)
         queued_message["thread_id"] = thread_id
+
+        # Validate decoded MIME names before any upload, including later parts.
+        for attachment in email_message.iter_attachments():
+            file_name = attachment.get_filename() or "attachment.bin"
+            if posixpath.isabs(file_name) or ".." in file_name.split("/"):
+                raise ValueError(
+                    "email attachment filename must stay within the attachments directory"
+                )
 
         folder_path = posixpath.join(
             uuid.uuid4().hex[:8],

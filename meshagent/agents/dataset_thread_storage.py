@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from meshagent.api.bounded_regex import matching_indices_async
+
 import asyncio
 import base64
 import contextlib
@@ -105,6 +107,7 @@ from .thread_storage import (
 
 if TYPE_CHECKING:
     from .adapter import LLMAdapter
+    from .dataset_thread_ownership import DatasetThreadOwnership
     from meshagent.api.room_server_client import DatasetTableStats, DatasetsClient
 
 logger = logging.getLogger("agent.dataset_thread_storage")
@@ -431,6 +434,20 @@ class _ActiveImageGeneration:
 
 
 class DatasetThreadStorage(ThreadStorage):
+    def _ownership_repository(self) -> DatasetThreadOwnership:
+        from .dataset_thread_ownership import DatasetThreadOwnership
+
+        _, namespace = self._thread_list_table(thread_dir=self._thread_dir_or_raise())
+        return DatasetThreadOwnership(client=self._client, namespace=namespace or [])
+
+    async def get_thread_owner(self, *, path: str) -> str | None:
+        return await self._ownership_repository().get_thread_owner(path=path)
+
+    async def claim_thread_owner(self, *, path: str, owner_id: str) -> None:
+        await self._ownership_repository().claim_thread_owner(
+            path=path, owner_id=owner_id
+        )
+
     @property
     def scheme(self) -> str:
         return "dataset"
@@ -609,6 +626,22 @@ class DatasetThreadStorage(ThreadStorage):
         datasets = self._client
         thread_dir = self._thread_dir_or_raise()
         table_name, namespace = self._thread_list_table(thread_dir=thread_dir)
+        if delete_storage:
+            normalized_path = _normalize_dataset_thread_storage_path(path=path)
+            path_parts = _normalize_path_parts(path=normalized_path.table_path)
+            thread_table = path_parts[-1]
+            thread_namespace = path_parts[:-1] if len(path_parts) > 1 else None
+            if (
+                thread_namespace != namespace
+                or thread_table == table_name
+                or any(
+                    part in (".", "..") or "\\" in part or "\0" in part
+                    for part in path_parts
+                )
+            ):
+                raise ValueError(
+                    "dataset deletion requires an owned thread in the configured repository"
+                )
         await self._ensure_thread_list_table(client=datasets, thread_dir=thread_dir)
         await datasets.delete(
             table=table_name,
@@ -616,10 +649,6 @@ class DatasetThreadStorage(ThreadStorage):
             where=f"path = {_dataset_sql_string_literal(path)}",
         )
         if delete_storage:
-            normalized_path = _normalize_dataset_thread_storage_path(path=path)
-            path_parts = _normalize_path_parts(path=normalized_path.table_path)
-            thread_table = path_parts[-1]
-            thread_namespace = path_parts[:-1] if len(path_parts) > 1 else None
             await datasets.drop_table(
                 name=thread_table,
                 namespace=thread_namespace,
@@ -3066,7 +3095,7 @@ class DatasetThreadStorage(ThreadStorage):
         name="grep_current_thread",
         description="search the current thread for text, includes messages outside the current context window",
     )
-    def grep_tool(
+    async def grep_tool(
         self,
         *,
         pattern: str,
@@ -3077,17 +3106,18 @@ class DatasetThreadStorage(ThreadStorage):
         del messages_before
         del messages_after
         flags = re.IGNORECASE if ignore_case else 0
-        matches = [
-            row
-            for row in self._rows
-            if re.search(pattern, self._format_row_for_search(row=row), flags)
-            is not None
-        ]
+        texts: list[str] = []
+
+        def search_texts():
+            for row in self._rows:
+                text = self._format_row_for_search(row=row)
+                texts.append(text)
+                yield text
+
+        matches = await matching_indices_async(pattern, search_texts(), flags)
         if len(matches) == 0:
             return "no messages were found with the specified pattern"
-        return "matching messages:\n" + "\n".join(
-            self._format_row_for_search(row=row) for row in matches
-        )
+        return "matching messages:\n" + "\n".join(texts[index] for index in matches)
 
     @staticmethod
     def _format_row_for_search(*, row: _StoredThreadRow) -> str:

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from meshagent.api.bounded_regex import matching_indices_async
+
 import asyncio
 import contextlib
 import json
@@ -1331,6 +1333,12 @@ class Channel:
     def channel_id(self) -> int | None:
         return self._channel_id
 
+    def on_thread_open_authorized(
+        self, *, request: OpenThread, sender: Participant | None
+    ) -> None:
+        """Notify the source channel after the supervisor checks thread access."""
+        del request, sender
+
     def handles(self, message: Message) -> bool:
         del message
         return True
@@ -1429,6 +1437,28 @@ class Channel:
         return self.send_agent_message_to_participant(
             participant=participant,
             payload=payload,
+        )
+
+    async def send_thread_event_to_participant_and_wait(
+        self,
+        *,
+        participant: Participant,
+        payload: AgentMessage,
+    ) -> bool:
+        supervisor = self.supervisor
+        if (
+            supervisor is not None
+            and isinstance(payload, AgentThreadMessage)
+            and not supervisor.can_receive_thread_events(
+                channel_id=self.channel_id,
+                participant_id=participant.id,
+                thread_id=payload.thread_id,
+            )
+        ):
+            # A denied delivery is handled; it must not fall back to a broadcast.
+            return True
+        return await self.send_agent_message_to_participant_and_wait(
+            participant=participant, payload=payload
         )
 
     def get_turn_toolkits(
@@ -1872,9 +1902,24 @@ class AgentSupervisor:
                     }
                 )
 
+            page = await outer.list_threads(
+                list_threads=ListThreads(
+                    type=AGENT_MESSAGE_THREAD_LIST,
+                    limit=200,
+                    offset=0,
+                ),
+                sender=context.on_behalf_of or context.caller,
+            )
             flags = re.IGNORECASE if ignore_case else 0
             try:
-                matcher = re.compile(needle, flags)
+                indices = await matching_indices_async(
+                    needle,
+                    (
+                        f"{entry.name}\n{entry.path}\n{entry.created_at}\n{entry.modified_at}"
+                        for entry in page.threads
+                    ),
+                    flags,
+                )
             except re.error as ex:
                 return JsonContent(
                     json={
@@ -1888,22 +1933,7 @@ class AgentSupervisor:
                     }
                 )
 
-            matches: list[dict[str, str]] = []
-            page = await outer.list_threads(
-                list_threads=ListThreads(
-                    type=AGENT_MESSAGE_THREAD_LIST,
-                    limit=200,
-                    offset=0,
-                ),
-                sender=context.on_behalf_of or context.caller,
-            )
-            for entry in page.threads:
-                haystack = (
-                    f"{entry.name}\n{entry.path}\n"
-                    f"{entry.created_at}\n{entry.modified_at}"
-                )
-                if matcher.search(haystack) is not None:
-                    matches.append(to_json_entry(entry))
+            matches = [to_json_entry(page.threads[index]) for index in indices]
 
             if len(matches) == 0:
                 return JsonContent(
@@ -1945,12 +1975,29 @@ class AgentSupervisor:
             return None
         return self._thread_namespace_by_thread_id.get(thread_id)
 
+    def can_receive_thread_events(
+        self, *, channel_id: int | None, participant_id: str, thread_id: str
+    ) -> bool:
+        """Authorize delivery without assigning ownership to a subscriber."""
+        if self._thread_isolation == "global":
+            return True
+        participant = self._participants_by_client_id.get((channel_id, participant_id))
+        if participant is None:
+            return False
+        namespace = self._participant_namespace(
+            participant=participant.to_participant()
+        )
+        return (
+            namespace is not None
+            and self.thread_namespace(thread_id=thread_id) == namespace
+        )
+
     def _participant_namespace(self, *, participant: Participant | None) -> str | None:
         if participant is None:
             return None
-        participant_name = participant.get_attribute("name")
-        if isinstance(participant_name, str) and participant_name.strip() != "":
-            return participant_name.strip()
+        participant_id = participant.id
+        if isinstance(participant_id, str) and participant_id.strip() != "":
+            return participant_id
         return None
 
     def _participants_for_namespace(
@@ -2007,7 +2054,7 @@ class AgentSupervisor:
     ) -> list[ChannelParticipant]:
         participants_by_id: dict[tuple[int, str], ChannelParticipant] = {}
         for participant in self._thread_watchers_by_client_id.values():
-            if participant.participant.name.strip() == namespace:
+            if participant.participant_id == namespace:
                 participants_by_id[participant.key] = participant
         return list(participants_by_id.values())
 
@@ -2305,6 +2352,30 @@ class AgentSupervisor:
             f"{self.__class__.__name__} must implement create_thread_id"
         )
 
+    async def register_new_thread(
+        self,
+        *,
+        thread_id: str,
+        sender: Participant | None,
+    ) -> None:
+        """Assign ownership only to a freshly generated server-side thread ID.
+
+        Trusted backends/channels call this before publishing or using new
+        threads. Never call it while opening a caller-supplied existing ID.
+        """
+        if self._thread_isolation != "participant":
+            return
+        owner_id = self._participant_namespace(participant=sender)
+        if owner_id is None:
+            raise ValueError("participant ID is required for isolated threads")
+        await self.thread_storage_repository_for_thread(
+            thread_id=thread_id
+        ).claim_thread_owner(
+            path=thread_id,
+            owner_id=owner_id,
+        )
+        self._thread_namespace_by_thread_id[thread_id] = owner_id
+
     async def create_thread(
         self,
         *,
@@ -2482,11 +2553,36 @@ class AgentSupervisor:
         list_threads: ListThreads,
         sender: Participant | None,
     ) -> ThreadListPage:
-        return await self.thread_storage_repository_for_sender(
-            sender=sender,
-        ).list_threads(
-            limit=list_threads.limit,
-            offset=list_threads.offset,
+        repository = self.thread_storage_repository_for_sender(sender=sender)
+        if self._thread_isolation == "global":
+            return await repository.list_threads(
+                limit=list_threads.limit,
+                offset=list_threads.offset,
+            )
+        limit = max(1, min(200, int(list_threads.limit)))
+        offset = max(0, int(list_threads.offset))
+        owner_id = self._participant_namespace(participant=sender)
+        entries: list[ThreadListEntry] = []
+        if owner_id is not None:
+            read_offset = 0
+            while True:
+                page = await repository.list_threads(limit=200, offset=read_offset)
+                for entry in page.threads:
+                    # Ownerless legacy data is never adopted by a reader.
+                    owner = await repository.get_thread_owner(path=entry.path)
+                    if owner == owner_id:
+                        entries.append(entry)
+                next_offset = page.offset + len(page.threads)
+                if next_offset >= page.total or not page.threads:
+                    break
+                if next_offset <= read_offset:
+                    raise RuntimeError("thread repository did not advance pagination")
+                read_offset = next_offset
+        return ThreadListPage(
+            threads=entries[offset : offset + limit],
+            total=len(entries),
+            offset=offset,
+            limit=limit,
         )
 
     async def route(self, message: Message) -> None:
@@ -2704,7 +2800,7 @@ class AgentSupervisor:
             code="thread_not_available",
         )
 
-    def _ensure_thread_access_for_message(
+    async def _ensure_thread_access_for_message(
         self,
         *,
         thread_id: str,
@@ -2718,16 +2814,20 @@ class AgentSupervisor:
         namespace = self._participant_namespace_for_message(message)
         if namespace is None:
             return AgentError(
-                message="participant name is required for isolated threads",
-                code="participant_name_required",
+                message="participant ID is required for isolated threads",
+                code="participant_id_required",
             )
 
-        existing = self._thread_namespace_by_thread_id.get(thread_id)
-        if existing is None:
-            self._thread_namespace_by_thread_id[thread_id] = namespace
-            return None
-        if existing != namespace:
+        try:
+            existing = await self.thread_storage_repository_for_thread(
+                thread_id=thread_id,
+            ).get_thread_owner(path=thread_id)
+        except Exception:
+            logger.exception("failed to read thread ownership")
             return self._thread_access_error(thread_id=thread_id)
+        if existing is None or existing != namespace:
+            return self._thread_access_error(thread_id=thread_id)
+        self._thread_namespace_by_thread_id[thread_id] = existing
         return None
 
     def _track_thread_open_for_client(
@@ -3236,6 +3336,18 @@ class AgentSupervisor:
                     ),
                 )
                 return
+            owner_id = self._participant_namespace(participant=message.sender)
+            if self._thread_isolation == "participant" and owner_id is None:
+                self._emit_start_thread_rejected(
+                    start_thread=start_thread,
+                    sender=message.sender,
+                    thread_id="",
+                    error=AgentError(
+                        message="participant ID is required for isolated threads",
+                        code="participant_id_required",
+                    ),
+                )
+                return
             try:
                 with tracer.start_as_current_span("agent.thread.create") as span:
                     span.set_attribute(
@@ -3243,6 +3355,10 @@ class AgentSupervisor:
                     )
                     created_thread = await self.create_thread(
                         start_thread=start_thread,
+                        sender=message.sender,
+                    )
+                    await self.register_new_thread(
+                        thread_id=created_thread.thread_id,
                         sender=message.sender,
                     )
                     span.set_attribute("agent.thread.id", created_thread.thread_id)
@@ -3257,7 +3373,7 @@ class AgentSupervisor:
                 return
             thread_id = created_thread.thread_id
 
-            access_error = self._ensure_thread_access_for_message(
+            access_error = await self._ensure_thread_access_for_message(
                 thread_id=thread_id,
                 message=message,
             )
@@ -3381,7 +3497,7 @@ class AgentSupervisor:
                     error=error,
                 )
                 return
-            access_error = self._ensure_thread_access_for_message(
+            access_error = await self._ensure_thread_access_for_message(
                 thread_id=turn_start.thread_id,
                 message=message,
             )
@@ -3437,7 +3553,7 @@ class AgentSupervisor:
                 _coerce_message_data(message.data, ChangeModel),
                 message.sender,
             )
-            access_error = self._ensure_thread_access_for_message(
+            access_error = await self._ensure_thread_access_for_message(
                 thread_id=change_model.thread_id,
                 message=message,
             )
@@ -3473,7 +3589,7 @@ class AgentSupervisor:
                 _coerce_message_data(message.data, TurnSteer),
                 message.sender,
             )
-            access_error = self._ensure_thread_access_for_message(
+            access_error = await self._ensure_thread_access_for_message(
                 thread_id=turn_steer.thread_id,
                 message=message,
             )
@@ -3512,7 +3628,7 @@ class AgentSupervisor:
                 _coerce_message_data(message.data, TurnInterrupt),
                 message.sender,
             )
-            access_error = self._ensure_thread_access_for_message(
+            access_error = await self._ensure_thread_access_for_message(
                 thread_id=turn_interrupt.thread_id,
                 message=message,
             )
@@ -3533,7 +3649,7 @@ class AgentSupervisor:
                 _coerce_message_data(message.data, AgentRealtimeAudioChunk),
                 message.sender,
             )
-            access_error = self._ensure_thread_access_for_message(
+            access_error = await self._ensure_thread_access_for_message(
                 thread_id=audio_chunk.thread_id,
                 message=message,
             )
@@ -3554,7 +3670,7 @@ class AgentSupervisor:
                 _coerce_message_data(message.data, AgentRealtimeAudioCommit),
                 message.sender,
             )
-            access_error = self._ensure_thread_access_for_message(
+            access_error = await self._ensure_thread_access_for_message(
                 thread_id=audio_commit.thread_id,
                 message=message,
             )
@@ -3575,7 +3691,7 @@ class AgentSupervisor:
                 _coerce_message_data(message.data, ApproveAgentToolCall),
                 message.sender,
             )
-            access_error = self._ensure_thread_access_for_message(
+            access_error = await self._ensure_thread_access_for_message(
                 thread_id=approval.thread_id,
                 message=message,
             )
@@ -3596,7 +3712,7 @@ class AgentSupervisor:
                 _coerce_message_data(message.data, RejectAgentToolCall),
                 message.sender,
             )
-            access_error = self._ensure_thread_access_for_message(
+            access_error = await self._ensure_thread_access_for_message(
                 thread_id=rejection.thread_id,
                 message=message,
             )
@@ -3617,7 +3733,7 @@ class AgentSupervisor:
                 _coerce_message_data(message.data, AgentSecretResponse),
                 message.sender,
             )
-            access_error = self._ensure_thread_access_for_message(
+            access_error = await self._ensure_thread_access_for_message(
                 thread_id=response.thread_id,
                 message=message,
             )
@@ -3638,7 +3754,7 @@ class AgentSupervisor:
                 _coerce_message_data(message.data, ClearThread),
                 message.sender,
             )
-            access_error = self._ensure_thread_access_for_message(
+            access_error = await self._ensure_thread_access_for_message(
                 thread_id=clear_thread.thread_id,
                 message=message,
             )
@@ -3707,7 +3823,7 @@ class AgentSupervisor:
                 _coerce_message_data(message.data, DeleteThread),
                 message.sender,
             )
-            access_error = self._ensure_thread_access_for_message(
+            access_error = await self._ensure_thread_access_for_message(
                 thread_id=delete_thread.thread_id,
                 message=message,
             )
@@ -3730,7 +3846,7 @@ class AgentSupervisor:
                 _coerce_message_data(message.data, RenameThread),
                 message.sender,
             )
-            access_error = self._ensure_thread_access_for_message(
+            access_error = await self._ensure_thread_access_for_message(
                 thread_id=rename_thread.thread_id,
                 message=message,
             )
@@ -3763,7 +3879,7 @@ class AgentSupervisor:
                 message,
                 data=thread_message,
             )
-            access_error = self._ensure_thread_access_for_message(
+            access_error = await self._ensure_thread_access_for_message(
                 thread_id=thread_message.thread_id,
                 message=message,
             )
@@ -3772,6 +3888,10 @@ class AgentSupervisor:
             client_id = self._client_id_for_thread_tracking(message)
             if message_type == AGENT_MESSAGE_THREAD_OPEN:
                 assert isinstance(thread_message, OpenThread)
+                if isinstance(message.source, Channel):
+                    message.source.on_thread_open_authorized(
+                        request=thread_message, sender=message.sender
+                    )
                 backend = self.agent_backend_for_name(
                     backend_name=thread_message.backend
                 )
@@ -4119,7 +4239,7 @@ class AgentProcess:
         source = request_message.source
         sender = request_message.sender
         if source is not None and sender is not None and isinstance(source, Channel):
-            sent = await source.send_agent_message_to_participant_and_wait(
+            sent = await source.send_thread_event_to_participant_and_wait(
                 participant=sender,
                 payload=payload,
             )
@@ -7159,7 +7279,7 @@ class LLMAgentProcess(AgentProcess):
         source = request_message.source
         sender = request_message.sender
         if source is not None and sender is not None and isinstance(source, Channel):
-            sent = await source.send_agent_message_to_participant_and_wait(
+            sent = await source.send_thread_event_to_participant_and_wait(
                 participant=sender,
                 payload=payload,
             )
@@ -7565,6 +7685,14 @@ class LLMAgentProcess(AgentProcess):
         automatic_turn_detection = (
             model_info is not None and model_info.turn_detection == "automatic"
         )
+        # Audio messages carry no per-turn authorization. A token from an
+        # explicit turn cannot authorize subsequent provider-detected turns.
+        if automatic_turn_detection and self._llm_delegation == "required":
+            logger.warning(
+                "rejecting automatic realtime audio: required LLM delegation "
+                "needs manual turn detection and an authorized TurnStart"
+            )
+            return
         expected_input_format = (
             _agent_audio_format_from_llm_audio_format(model_info.input_format)
             if model_info is not None
@@ -7751,6 +7879,18 @@ class LLMAgentProcess(AgentProcess):
         if "audio" not in self._current_model_modalities():
             return
 
+        model_info = self._current_model_info()
+        automatic_turn_detection = (
+            model_info is not None and model_info.turn_detection == "automatic"
+        )
+        # A standalone commit can also start the provider session.
+        if automatic_turn_detection and self._llm_delegation == "required":
+            logger.warning(
+                "rejecting automatic realtime audio: required LLM delegation "
+                "needs manual turn detection and an authorized TurnStart"
+            )
+            return
+
         session = await self.ensure_session_context(turn_id=self._turn_id)
         if not session.supports_realtime_audio:
             return
@@ -7758,10 +7898,6 @@ class LLMAgentProcess(AgentProcess):
         if turn_id is None:
             return
 
-        model_info = self._current_model_info()
-        automatic_turn_detection = (
-            model_info is not None and model_info.turn_detection == "automatic"
-        )
         if not automatic_turn_detection:
             self._pending_realtime_audio_chunks_by_turn_id[turn_id] = [
                 *self._pending_realtime_audio_chunks

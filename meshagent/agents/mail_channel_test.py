@@ -1,7 +1,9 @@
 import asyncio
 import base64
 from email.message import EmailMessage
+import json
 import logging
+import posixpath
 import uuid
 
 import pytest
@@ -10,6 +12,7 @@ from meshagent.agents.adapter import LLMAdapter
 from meshagent.agents.mail_channel import MailChannel
 from meshagent.agents.mail_common import SmtpConfiguration
 from meshagent.agents.messages import (
+    AgentFileContent,
     ParticipantDisconnect,
     AgentTextContentDelta,
     AgentTextContentEnded,
@@ -18,7 +21,7 @@ from meshagent.agents.messages import (
     TurnStart,
     TurnStarted,
 )
-from meshagent.agents.process import Message
+from meshagent.agents.process import AgentSupervisor, Channel, Message
 from meshagent.agents.thread_schema import thread_list_schema
 from meshagent.api import Participant
 from meshagent.api.messaging import FileContent
@@ -60,6 +63,8 @@ class _FakeStorage:
         self.exists_calls: list[str] = []
 
     async def upload(self, *, path: str, data: bytes) -> None:
+        if path in self.uploaded:
+            raise FileExistsError(path)
         self.uploaded[path] = data
 
     async def exists(self, *, path: str) -> bool:
@@ -206,9 +211,16 @@ class _FakeRoom:
         self.is_closed = False
 
 
-class _RecordingSupervisor:
+class _RecordingSupervisor(AgentSupervisor):
     def __init__(self) -> None:
+        super().__init__()
         self.sent: list[Message] = []
+
+    def register_channel(self, _channel: Channel) -> int:
+        return 1
+
+    def unregister_channel(self, _channel_id: int, _channel: Channel) -> None:
+        return None
 
     def send(self, message: Message) -> None:
         self.sent.append(message)
@@ -288,6 +300,255 @@ def _email_bytes(
 async def _drain() -> None:
     await asyncio.sleep(0)
     await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enable_attachments", [True, False])
+@pytest.mark.parametrize(
+    "attachment_header",
+    [
+        b'Content-Disposition: attachment; filename="/outside.txt"',
+        b'Content-Disposition: attachment; filename="//outside.txt"',
+        b'Content-Disposition: attachment; filename="../message.json"',
+        b'Content-Disposition: attachment; filename="nested/../../outside.txt"',
+        b"Content-Disposition: attachment; filename*=utf-8''%2Foutside.txt",
+        b"Content-Disposition: attachment; filename*0*=utf-8''%2Fout;\r\n"
+        b" filename*1*=side.txt",
+        b'Content-Disposition: attachment; filename="=?utf-8?q?=2Foutside.txt?="',
+        b'Content-Disposition: attachment\r\nContent-Type: application/octet-stream; name="/outside.txt"',
+        b"Content-Disposition: attachment; filename*=utf-8''%2E%2E%2Foutside.txt",
+    ],
+)
+async def test_mail_channel_rejects_attachment_path_escape(
+    attachment_header: bytes, enable_attachments: bool
+) -> None:
+    room = _FakeRoom()
+    channel = MailChannel(
+        room=room,
+        queue_name="mailbox@mail.meshagent.com",
+        email_address="mailbox@mail.meshagent.com",
+        enable_attachments=enable_attachments,
+    )
+    raw_message = _email_bytes(
+        from_address="alice@example.com",
+        to_address="mailbox@mail.meshagent.com",
+        subject="Attachments",
+        body="hello",
+        attachments=[("safe.txt", b"safe"), ("payload.bin", b"untrusted")],
+    )
+    # Keep the MIME encodings intact until the real save boundary parses them.
+    raw_message = raw_message.replace(
+        b"Content-Type: application/octet-stream\n"
+        b"Content-Transfer-Encoding: base64\n"
+        b'Content-Disposition: attachment; filename="payload.bin"',
+        (
+            b""
+            if b"Content-Type:" in attachment_header
+            else b"Content-Type: application/octet-stream\n"
+        )
+        + b"Content-Transfer-Encoding: base64\n"
+        + attachment_header,
+    )
+    with pytest.raises(ValueError, match="attachment filename"):
+        await channel._save_email_message(
+            content=raw_message, role="user", thread_id="thread"
+        )
+    # A later invalid part must not leave earlier attachments or metadata behind.
+    assert room.storage.uploaded == {}
+    assert room.datasets.tables == {}
+
+
+@pytest.mark.asyncio
+async def test_mail_channel_preserves_relative_attachment_paths_and_contents() -> None:
+    room = _FakeRoom()
+    channel = MailChannel(
+        room=room,
+        queue_name="mailbox@mail.meshagent.com",
+        email_address="mailbox@mail.meshagent.com",
+    )
+    filenames = [
+        "report.txt",
+        "a/report.txt",
+        "b/report.txt",
+        "résumé 2026.txt",
+        "%2Foutside.txt",
+    ]
+    raw_message = _email_bytes(
+        from_address="alice@example.com",
+        to_address="mailbox@mail.meshagent.com",
+        subject="Attachments",
+        body="hello",
+        attachments=[(name, name.encode("utf-8")) for name in filenames],
+    )
+    saved = await channel._save_email_message(
+        content=raw_message, role="user", thread_id="thread"
+    )
+    base_path = posixpath.dirname(saved["path"])
+    assert base_path.startswith(".emails/")
+    paths = [f"{base_path}/attachments/{name}" for name in filenames]
+    assert saved["attachments"] == paths
+    for path, name in zip(paths, filenames, strict=True):
+        assert room.storage.uploaded[path] == name.encode("utf-8")
+    assert room.storage.uploaded[f"{base_path}/message.eml"] == raw_message
+    assert json.loads(room.storage.uploaded[saved["path"]]) == saved
+    records = next(iter(room.datasets.tables.values()))
+    assert json.loads(records[0]["json"]) == saved
+    assert [
+        item.url
+        for item in channel._content_from_mail_message(message=saved)
+        if isinstance(item, AgentFileContent)
+    ] == [f"room:///{path}" for path in paths]
+
+
+@pytest.mark.asyncio
+async def test_mail_channel_decodes_attachment_bodies_as_they_are_uploaded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    room = _FakeRoom()
+    channel = MailChannel(
+        room=room,
+        queue_name="mailbox@mail.meshagent.com",
+        email_address="mailbox@mail.meshagent.com",
+    )
+    decoded_names: list[str] = []
+    original_get_content = EmailMessage.get_content
+    original_upload = room.storage.upload
+
+    def get_content(message: EmailMessage, *args, **kwargs):
+        filename = message.get_filename()
+        if filename is not None:
+            decoded_names.append(filename)
+        return original_get_content(message, *args, **kwargs)
+
+    async def upload(*, path: str, data: bytes) -> None:
+        if path.endswith("/attachments/first.txt"):
+            assert decoded_names == ["first.txt"]
+        elif path.endswith("/attachments/second.txt"):
+            assert decoded_names == ["first.txt", "second.txt"]
+        await original_upload(path=path, data=data)
+
+    monkeypatch.setattr(EmailMessage, "get_content", get_content)
+    monkeypatch.setattr(room.storage, "upload", upload)
+    await channel._save_email_message(
+        content=_email_bytes(
+            from_address="alice@example.com",
+            to_address="mailbox@mail.meshagent.com",
+            subject="Attachments",
+            body="hello",
+            attachments=[("first.txt", b"first"), ("second.txt", b"second")],
+        ),
+        role="user",
+        thread_id="thread",
+    )
+    assert decoded_names == ["first.txt", "second.txt"]
+
+
+@pytest.mark.asyncio
+async def test_mail_channel_preserves_unnamed_attachment_fallback() -> None:
+    room = _FakeRoom()
+    channel = MailChannel(
+        room=room,
+        queue_name="mailbox@mail.meshagent.com",
+        email_address="mailbox@mail.meshagent.com",
+    )
+    message = EmailMessage()
+    message.set_content("hello")
+    message.add_attachment(b"data", maintype="application", subtype="octet-stream")
+    saved = await channel._save_email_message(
+        content=message.as_bytes(), role="user", thread_id="thread"
+    )
+    assert len(saved["attachments"]) == 1
+    assert saved["attachments"][0].endswith("/attachments/attachment.bin")
+    assert room.storage.uploaded[saved["attachments"][0]] == b"data"
+
+
+@pytest.mark.asyncio
+async def test_mail_channel_duplicate_attachment_does_not_overwrite() -> None:
+    room = _FakeRoom()
+    channel = MailChannel(
+        room=room,
+        queue_name="mailbox@mail.meshagent.com",
+        email_address="mailbox@mail.meshagent.com",
+    )
+    raw_message = _email_bytes(
+        from_address="alice@example.com",
+        to_address="mailbox@mail.meshagent.com",
+        subject="Attachments",
+        body="hello",
+        attachments=[("same.txt", b"first"), ("same.txt", b"second")],
+    )
+    with pytest.raises(FileExistsError):
+        await channel._save_email_message(
+            content=raw_message, role="user", thread_id="thread"
+        )
+    assert list(room.storage.uploaded.values()) == [b"first"]
+    assert room.datasets.tables == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("direction", ["inbound", "outbound"])
+async def test_mail_channel_entry_points_reject_escape_and_accept_next_message(
+    direction: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    room = _FakeRoom()
+    supervisor = _RecordingSupervisor()
+    smtp_messages: list[EmailMessage] = []
+
+    async def fake_send(message: EmailMessage, **kwargs) -> None:
+        smtp_messages.append(message)
+
+    monkeypatch.setattr("meshagent.agents.mail_channel.aiosmtplib.send", fake_send)
+    channel = MailChannel(
+        room=room,
+        queue_name="mailbox@mail.meshagent.com",
+        email_address="mailbox@mail.meshagent.com",
+        smtp=SmtpConfiguration(hostname="smtp.example.com", port=587),
+    )
+
+    async def deliver(filename: str) -> None:
+        if direction == "inbound":
+            raw_message = _email_bytes(
+                from_address="alice@example.com",
+                to_address="mailbox@mail.meshagent.com",
+                subject="Attachments",
+                body="hello",
+                attachments=[(filename, b"data")],
+            )
+            await channel._handle_inbound_queue_message(
+                queued_message={"base64": base64.b64encode(raw_message).decode("ascii")}
+            )
+        else:
+            await channel.start_thread(
+                thread_id="thread",
+                to_address="alice@example.com",
+                subject="Attachments",
+                body="hello",
+                attachments=[
+                    FileContent(
+                        name=filename,
+                        data=b"data",
+                        mime_type="application/octet-stream",
+                    )
+                ],
+            )
+
+    await channel.start(supervisor)  # type: ignore[arg-type]
+    try:
+        with pytest.raises(ValueError, match="attachment filename"):
+            await deliver("/outside.txt")
+        assert room.storage.uploaded == {}
+        assert all(not records for records in room.datasets.tables.values())
+        assert supervisor.sent == []
+        assert smtp_messages == []
+        await deliver("report.txt")
+        assert any(
+            path.endswith("/attachments/report.txt") for path in room.storage.uploaded
+        )
+        assert sum(len(records) for records in room.datasets.tables.values()) == 1
+        assert len(supervisor.sent) == (1 if direction == "inbound" else 0)
+        assert len(smtp_messages) == (1 if direction == "outbound" else 0)
+    finally:
+        await channel.stop(supervisor)  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio
@@ -827,3 +1088,27 @@ async def test_mail_channel_receive_loop_exits_quietly_after_room_close(
         for record in caplog.records
         if record.name == "mail-channel" and record.levelno >= logging.ERROR
     ] == []
+
+
+@pytest.mark.asyncio
+async def test_isolated_mail_registers_fresh_thread_with_channel_principal():
+    room = _FakeRoom()
+    supervisor = _RecordingSupervisor()
+    supervisor.set_thread_isolation("participant")
+    channel = MailChannel(
+        room=room,
+        queue_name="mail",
+        email_address="assistant@example.com",
+        thread_dir="threads",
+    )
+    await channel.start(supervisor)
+    try:
+        message = {"id": "message-id", "from": "sender@example.com", "subject": "work"}
+        sender = channel._participant_for_message(message=message)
+        path = await channel._resolve_thread_id(message=message, sender=sender)
+        assert (
+            await supervisor.thread_storage_repository.get_thread_owner(path=path)
+            == sender.id
+        )
+    finally:
+        await channel.stop(supervisor)

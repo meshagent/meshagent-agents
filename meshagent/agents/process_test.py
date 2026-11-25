@@ -1,8 +1,9 @@
 import asyncio
 import uuid
 from contextlib import suppress
+from datetime import UTC, datetime, timedelta
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 
@@ -96,6 +97,7 @@ from meshagent.agents.messages import (
     CloseThread,
     DeleteThread,
     ListThreads,
+    LLMAuthorization,
     ModelsRequest,
     OpenThread,
     ParticipantConnect,
@@ -1398,6 +1400,7 @@ class _RecordingLLMAdapter(LLMAdapter[dict[str, Any]]):
                 "messages": [*context.messages],
                 "metadata": dict(context.metadata),
                 "event_handler": event_handler,
+                "llm_authorization_token": context.llm_authorization_token,
             }
         )
         self.start_session_event.set()
@@ -4215,7 +4218,7 @@ async def test_agent_supervisor_participant_isolation_sends_thread_lifecycle_eve
         id="participant-1",
         attributes={"name": "participant"},
     )
-    same_participant_other_tab = RemoteParticipant(
+    same_name_attacker = RemoteParticipant(
         id="participant-2",
         attributes={"name": "participant"},
     )
@@ -4227,7 +4230,7 @@ async def test_agent_supervisor_participant_isolation_sends_thread_lifecycle_eve
     await supervisor.start()
 
     try:
-        for participant in [sender, same_participant_other_tab, different_participant]:
+        for participant in [sender, same_name_attacker, different_participant]:
             await supervisor.route(
                 Message(
                     data=ParticipantConnect(
@@ -4238,7 +4241,7 @@ async def test_agent_supervisor_participant_isolation_sends_thread_lifecycle_eve
                 )
             )
 
-        for participant in [sender, same_participant_other_tab, different_participant]:
+        for participant in [sender, same_name_attacker, different_participant]:
             await supervisor.route(
                 Message(
                     data=WatchThreads(type=AGENT_MESSAGE_THREAD_WATCH),
@@ -4259,7 +4262,7 @@ async def test_agent_supervisor_participant_isolation_sends_thread_lifecycle_eve
             lambda: any(
                 isinstance(payload, ThreadCreated)
                 for payload in channel.direct_payloads_by_participant_id.get(
-                    same_participant_other_tab.id, []
+                    sender.id, []
                 )
             )
         )
@@ -4313,16 +4316,12 @@ async def test_agent_supervisor_participant_isolation_sends_thread_lifecycle_eve
         ]
         mirrored_direct_payloads = [
             payload
-            for payload in channel.direct_payloads_by_participant_id[
-                same_participant_other_tab.id
-            ]
+            for payload in channel.direct_payloads_by_participant_id.get(
+                same_name_attacker.id, []
+            )
             if isinstance(payload, (ThreadCreated, ThreadUpdated, ThreadDeleted))
         ]
-        assert [type(payload) for payload in mirrored_direct_payloads] == [
-            ThreadCreated,
-            ThreadUpdated,
-            ThreadDeleted,
-        ]
+        assert mirrored_direct_payloads == []
         assert [
             payload
             for payload in channel.direct_payloads_by_participant_id.get(
@@ -4803,6 +4802,10 @@ async def test_agent_supervisor_participant_isolation_rejects_other_participant_
     first_client = _ThreadParticipant(name="First", participant_id="client-1")
     second_client = _ThreadParticipant(name="Second", participant_id="client-2")
 
+    await supervisor.thread_storage_repository.claim_thread_owner(
+        path="/threads/private",
+        owner_id=first_client.id,
+    )
     await supervisor.start()
     try:
         await supervisor.route(
@@ -4815,7 +4818,7 @@ async def test_agent_supervisor_participant_isolation_rejects_other_participant_
                 ),
             )
         )
-        assert supervisor.thread_namespace(thread_id="/threads/private") == "First"
+        assert supervisor.thread_namespace(thread_id="/threads/private") == "client-1"
         assert len(supervisor.created_processes) == 1
         process = supervisor.created_processes[0]
         await _wait_for(lambda: len(process.received) == 1)
@@ -4893,6 +4896,10 @@ async def test_agent_supervisor_participant_isolation_blocks_open_from_other_par
     first_client = _ThreadParticipant(name="First", participant_id="client-1")
     second_client = _ThreadParticipant(name="Second", participant_id="client-2")
 
+    await supervisor.thread_storage_repository.claim_thread_owner(
+        path="/threads/private",
+        owner_id=first_client.id,
+    )
     await supervisor.start()
     try:
         await supervisor.route(
@@ -4904,7 +4911,7 @@ async def test_agent_supervisor_participant_isolation_blocks_open_from_other_par
                 ),
             )
         )
-        assert supervisor.thread_namespace(thread_id="/threads/private") == "First"
+        assert supervisor.thread_namespace(thread_id="/threads/private") == "client-1"
         assert len(supervisor.created_processes) == 1
         process = supervisor.created_processes[0]
         await _wait_for(lambda: len(process.received) == 1)
@@ -8492,9 +8499,10 @@ async def test_llm_agent_process_preserves_data_url_file_attachments() -> None:
 
 
 @pytest.mark.asyncio
-async def test_llm_agent_process_realtime_audio_commit_then_turn_start_runs_one_turn() -> (
-    None
-):
+@pytest.mark.parametrize("llm_delegation", ["optional", "required"])
+async def test_llm_agent_process_realtime_audio_commit_then_turn_start_runs_one_turn(
+    llm_delegation: Literal["optional", "required"],
+) -> None:
     session = _RealtimeAudioRecordingSession()
     adapter = _AudioRecordingLLMAdapter(session=session)
     supervisor = _RecordingSupervisor()
@@ -8504,6 +8512,7 @@ async def test_llm_agent_process_realtime_audio_commit_then_turn_start_runs_one_
         thread_id="thread-1",
         llm_adapter=adapter,
         thread_status_publisher=thread_status_publisher,
+        llm_delegation=llm_delegation,
     )
 
     await process.start(supervisor)
@@ -8537,6 +8546,14 @@ async def test_llm_agent_process_realtime_audio_commit_then_turn_start_runs_one_
                     message_id="audio-turn-start-1",
                     turn_id="turn-1",
                     output_modalities=["text"],
+                    llm_authorization=(
+                        LLMAuthorization(
+                            token="test-delegation",
+                            expires_at=datetime.now(UTC) + timedelta(minutes=1),
+                        )
+                        if llm_delegation == "required"
+                        else None
+                    ),
                 ),
             )
         )
@@ -8563,6 +8580,9 @@ async def test_llm_agent_process_realtime_audio_commit_then_turn_start_runs_one_
     assert len(adapter.start_session_calls) == 1
     assert callable(adapter.start_session_calls[0]["event_handler"])
     assert adapter.start_session_calls[0]["metadata"]["turn_id"] == "turn-1"
+    assert adapter.start_session_calls[0]["llm_authorization_token"] == (
+        "test-delegation" if llm_delegation == "required" else None
+    )
     assert len(supervisor.payloads(message_type=AGENT_EVENT_TURN_START_ACCEPTED)) == 1
     assert len(supervisor.payloads(message_type=AGENT_EVENT_TURN_STARTED)) == 1
     assert len(supervisor.payloads(message_type=AGENT_EVENT_TURN_ENDED)) == 1
@@ -8625,6 +8645,126 @@ async def test_llm_agent_process_realtime_audio_commit_then_turn_start_runs_one_
     assert emitted_types.index(AGENT_EVENT_AUDIO_TRANSCRIPTION_COMPLETED) < (
         emitted_types.index(AGENT_EVENT_TURN_ENDED)
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached_authorization", [False, True])
+@pytest.mark.parametrize("audio_message", ["chunk", "empty_chunk", "commit"])
+async def test_llm_agent_process_required_delegation_blocks_automatic_audio(
+    audio_message: str, cached_authorization: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    session = _RealtimeAudioRecordingSession()
+    adapter = _AutomaticAudioRecordingLLMAdapter(session=session)
+    supervisor = _RecordingSupervisor()
+    process = _make_llm_agent_process(
+        room=_DownloadRecordingRoom(),
+        thread_id="thread-1",
+        llm_adapter=adapter,
+        llm_delegation="required",
+        toolkits=[Toolkit(name="storage", tools=[])],
+    )
+    caller = _ThreadParticipant(name="caller", participant_id="caller-id")
+    await process.start(supervisor)
+    try:
+        if cached_authorization:
+            await process.ensure_session_context(turn_id="previous-turn")
+            session.set_llm_authorization_token("previous-turn-delegation")
+            process._active_llm_authorization_token = "previous-turn-delegation"
+            process._turn_id = "previous-turn"
+
+        if audio_message == "commit":
+            await process.on_realtime_audio_commit(
+                Message(
+                    data=AgentRealtimeAudioCommit(
+                        type=AGENT_MESSAGE_REALTIME_AUDIO_COMMIT,
+                        thread_id="thread-1",
+                        turn_id="caller-chosen-turn",
+                    ),
+                    sender=caller,
+                )
+            )
+        else:
+            await process.on_realtime_audio_chunk(
+                Message(
+                    data=AgentRealtimeAudioChunk(
+                        type=AGENT_MESSAGE_REALTIME_AUDIO_CHUNK,
+                        thread_id="thread-1",
+                        data=b"pcm-bytes" if audio_message == "chunk" else b"",
+                    ),
+                    sender=caller,
+                )
+            )
+
+        assert adapter.start_session_calls == []
+        assert adapter.realtime_session_calls == []
+        assert adapter.calls == []
+        assert session.audio_chunk_calls == []
+        assert session.commit_calls == 0
+        assert process.session_context is (session if cached_authorization else None)
+        assert supervisor.payloads(message_type=AGENT_EVENT_TURN_STARTED) == []
+        assert "required LLM delegation" in caplog.text
+    finally:
+        await process.stop(supervisor)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expired", [False, True])
+async def test_llm_agent_process_manual_audio_requires_authorized_turn(
+    expired: bool,
+) -> None:
+    session = _RealtimeAudioRecordingSession()
+    adapter = _AudioRecordingLLMAdapter(session=session)
+    supervisor = _RecordingSupervisor()
+    process = _make_llm_agent_process(
+        room=_DownloadRecordingRoom(),
+        thread_id="thread-1",
+        llm_adapter=adapter,
+        llm_delegation="required",
+    )
+    await process.start(supervisor)
+    try:
+        await process.on_realtime_audio_chunk(
+            Message(
+                data=AgentRealtimeAudioChunk(
+                    type=AGENT_MESSAGE_REALTIME_AUDIO_CHUNK,
+                    thread_id="thread-1",
+                    data=b"pcm-bytes",
+                )
+            )
+        )
+        await process.on_realtime_audio_commit(
+            Message(
+                data=AgentRealtimeAudioCommit(
+                    type=AGENT_MESSAGE_REALTIME_AUDIO_COMMIT,
+                    thread_id="thread-1",
+                    turn_id="turn-1",
+                )
+            )
+        )
+        await process.on_turn_start(
+            Message(
+                data=TurnStart(
+                    type=AGENT_MESSAGE_TURN_START,
+                    thread_id="thread-1",
+                    turn_id="turn-1",
+                    llm_authorization=(
+                        LLMAuthorization(
+                            token="expired-delegation",
+                            expires_at=datetime.now(UTC) - timedelta(minutes=1),
+                        )
+                        if expired
+                        else None
+                    ),
+                )
+            )
+        )
+        assert supervisor.payloads(message_type=AGENT_EVENT_TURN_START_ACCEPTED) == []
+        assert adapter.start_session_calls == []
+        assert adapter.calls == []
+        assert session.audio_chunk_calls == []
+        assert session.commit_calls == 0
+    finally:
+        await process.stop(supervisor)
 
 
 @pytest.mark.asyncio
