@@ -9,8 +9,9 @@ from pathlib import Path
 class SqliteThreadOwnership:
     """Write-once ownership, independent of mutable thread names and transcripts.
 
-    Keep this database on persistent, agent-private storage. Missing records deny
-    access; deleting a transcript never makes its ID available for reassignment.
+    Keep this database on persistent, agent-private storage. The supervisor may
+    claim ownerless legacy history on explicit open/resume; deleting a transcript
+    never makes its ID available for reassignment.
     """
 
     def __init__(self, path: Path) -> None:

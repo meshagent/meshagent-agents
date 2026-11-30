@@ -26,6 +26,7 @@ from typing import (
 from urllib.parse import urlparse
 
 from meshagent.api import Participant
+from meshagent.api.participant import AuthenticatedIdentity
 from meshagent.api.messaging import Content, ErrorContent, FileContent, JsonContent
 from meshagent.agents.adapter import (
     LLMAdapter,
@@ -39,6 +40,7 @@ from meshagent.tools import FunctionTool, ToolContext, Toolkit, tool
 from opentelemetry import trace
 from pydantic_core import from_json as pydantic_core_from_json
 from .thread_adapter import default_format_message
+from .thread_identity import participant_owns_thread, thread_owner_key
 from .thread_storage import (
     NoopThreadStorageRepository,
     ThreadListEntry,
@@ -678,6 +680,8 @@ class ParticipantInfo:
     participant_id: str
     name: str
     attributes: dict[str, Any]
+    authenticated_identity: AuthenticatedIdentity | None = None
+    authenticated_room_name: str | None = None
 
     @classmethod
     def from_participant(cls, participant: Participant) -> ParticipantInfo:
@@ -686,13 +690,20 @@ class ParticipantInfo:
             participant_id=participant.id,
             name=raw_name if isinstance(raw_name, str) else "",
             attributes=dict(participant.attributes),
+            authenticated_identity=participant.authenticated_identity,
+            authenticated_room_name=participant.authenticated_room_name,
         )
 
     def to_participant(self) -> Participant:
         attributes = dict(self.attributes)
         if self.name != "" or "name" in attributes:
             attributes["name"] = self.name
-        return Participant(id=self.participant_id, attributes=attributes)
+        return Participant(
+            id=self.participant_id,
+            attributes=attributes,
+            authenticated_identity=self.authenticated_identity,
+            authenticated_room_name=self.authenticated_room_name,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1984,21 +1995,12 @@ class AgentSupervisor:
         participant = self._participants_by_client_id.get((channel_id, participant_id))
         if participant is None:
             return False
-        namespace = self._participant_namespace(
-            participant=participant.to_participant()
-        )
-        return (
-            namespace is not None
-            and self.thread_namespace(thread_id=thread_id) == namespace
+        return participant_owns_thread(
+            participant.to_participant(), self.thread_namespace(thread_id=thread_id)
         )
 
     def _participant_namespace(self, *, participant: Participant | None) -> str | None:
-        if participant is None:
-            return None
-        participant_id = participant.id
-        if isinstance(participant_id, str) and participant_id.strip() != "":
-            return participant_id
-        return None
+        return thread_owner_key(participant)
 
     def _participants_for_namespace(
         self,
@@ -2009,12 +2011,9 @@ class AgentSupervisor:
         participants_by_id: dict[str, Participant] = {}
         for channel_participant in self._participants_by_client_id.values():
             participant = channel_participant.to_participant()
-            if self._participant_namespace(participant=participant) == namespace:
+            if participant_owns_thread(participant, namespace):
                 participants_by_id[participant.id] = participant
-        if (
-            fallback is not None
-            and self._participant_namespace(participant=fallback) == namespace
-        ):
+        if fallback is not None and participant_owns_thread(fallback, namespace):
             participants_by_id[fallback.id] = fallback
         return list(participants_by_id.values())
 
@@ -2054,7 +2053,7 @@ class AgentSupervisor:
     ) -> list[ChannelParticipant]:
         participants_by_id: dict[tuple[int, str], ChannelParticipant] = {}
         for participant in self._thread_watchers_by_client_id.values():
-            if participant.participant_id == namespace:
+            if participant_owns_thread(participant.to_participant(), namespace):
                 participants_by_id[participant.key] = participant
         return list(participants_by_id.values())
 
@@ -2570,7 +2569,7 @@ class AgentSupervisor:
                 for entry in page.threads:
                     # Ownerless legacy data is never adopted by a reader.
                     owner = await repository.get_thread_owner(path=entry.path)
-                    if owner == owner_id:
+                    if participant_owns_thread(sender, owner):
                         entries.append(entry)
                 next_offset = page.offset + len(page.threads)
                 if next_offset >= page.total or not page.threads:
@@ -2819,13 +2818,14 @@ class AgentSupervisor:
             )
 
         try:
-            existing = await self.thread_storage_repository_for_thread(
+            repository = self.thread_storage_repository_for_thread(
                 thread_id=thread_id,
-            ).get_thread_owner(path=thread_id)
+            )
+            existing = await repository.get_thread_owner(path=thread_id)
         except Exception:
             logger.exception("failed to read thread ownership")
             return self._thread_access_error(thread_id=thread_id)
-        if existing is None or existing != namespace:
+        if not participant_owns_thread(message.sender, existing):
             return self._thread_access_error(thread_id=thread_id)
         self._thread_namespace_by_thread_id[thread_id] = existing
         return None
@@ -3072,7 +3072,12 @@ class AgentSupervisor:
         sender: Participant | None,
     ) -> None:
         if self._thread_isolation == "participant":
-            namespace = self._participant_namespace(participant=sender)
+            path = (
+                payload.path
+                if isinstance(payload, ThreadDeleted)
+                else payload.thread.path
+            )
+            namespace = self.thread_namespace(thread_id=path)
             if namespace is None:
                 return
             participants = self._thread_watchers_for_namespace(
@@ -3085,7 +3090,10 @@ class AgentSupervisor:
         participants_by_key = {
             participant.key: participant for participant in participants
         }
-        if fallback is not None:
+        if fallback is not None and (
+            self._thread_isolation != "participant"
+            or participant_owns_thread(fallback.to_participant(), namespace)
+        ):
             participants_by_key[fallback.key] = fallback
 
         for participant in participants_by_key.values():
@@ -3833,12 +3841,12 @@ class AgentSupervisor:
                 delete_thread=delete_thread,
                 sender=message.sender,
             )
-            self._thread_namespace_by_thread_id.pop(delete_thread.thread_id, None)
             await self._stop_thread_process(thread_id=delete_thread.thread_id)
             self._emit_thread_deleted(
                 path=delete_thread.thread_id,
                 sender=message.sender,
             )
+            self._thread_namespace_by_thread_id.pop(delete_thread.thread_id, None)
             return
 
         elif message_type == AGENT_MESSAGE_THREAD_RENAME:

@@ -683,6 +683,9 @@ async def test_chat_channel_start_thread_message_allocates_thread_and_routes_tur
 
     await channel.start(supervisor)
     try:
+        # The recording supervisor queues lifecycle messages without routing them.
+        for lifecycle in supervisor.lifecycle:
+            await supervisor._route(lifecycle)
         room.messaging.emit_message(
             RoomMessage(
                 from_participant_id=caller.id,
@@ -4192,7 +4195,7 @@ async def test_thread_subscription_delivery_requires_current_authorization(
                         participant=participant, websocket=websocket
                     )
                 )
-        supervisor._thread_namespace_by_thread_id["private-thread"] = "Owner"
+        await supervisor.register_new_thread(thread_id="private-thread", sender=owner)
         channel._event_buffer_by_thread["private-thread"] = [
             {
                 "type": AGENT_EVENT_TEXT_CONTENT_DELTA,
@@ -4347,7 +4350,7 @@ async def test_websocket_subscription_rechecks_authorization_after_queued_send()
             participant=ParticipantInfo.from_participant(caller),
         )
         supervisor._participants_by_client_id[record.key] = record
-        supervisor._thread_namespace_by_thread_id["private-thread"] = "Owner"
+        await supervisor.register_new_thread(thread_id="private-thread", sender=caller)
         channel._register_open_participant(
             thread_id="private-thread", participant_id=caller.id
         )
@@ -4385,7 +4388,7 @@ def test_thread_receive_policy_does_not_acquire_unknown_owner():
         channel_id=7, participant_id=caller.id, thread_id="unknown"
     )
     assert supervisor.thread_namespace(thread_id="unknown") is None
-    supervisor._thread_namespace_by_thread_id["known"] = "Owner"
+    supervisor._thread_namespace_by_thread_id["known"] = caller.id
     assert supervisor.can_receive_thread_events(
         channel_id=7, participant_id=caller.id, thread_id="known"
     )
@@ -4401,7 +4404,7 @@ async def test_isolated_replay_waits_for_queued_participant_registration():
     channel = MessagingChatChannel(room=room)
     supervisor = _RecordingSupervisor()
     supervisor.set_thread_isolation("participant")
-    supervisor._thread_namespace_by_thread_id["private-thread"] = "Owner"
+    await supervisor.register_new_thread(thread_id="private-thread", sender=owner)
     await channel.start(supervisor)
     try:
         channel._event_buffer_by_thread["private-thread"] = [
@@ -4464,7 +4467,7 @@ async def test_loaded_history_rechecks_access_after_queued_websocket_send(revoke
             participant=ParticipantInfo.from_participant(owner),
         )
         supervisor._participants_by_client_id[record.key] = record
-        supervisor._thread_namespace_by_thread_id["private-thread"] = "Owner"
+        await supervisor.register_new_thread(thread_id="private-thread", sender=owner)
         process = ChatAgentProcess(thread_id="private-thread")
         process._agent_messages.append(
             AgentTextContentDelta(
