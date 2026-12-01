@@ -11,7 +11,10 @@ from meshagent.api.room_server_client import (
     RequiredSchema,
     RequiredTable,
     TOOL_SEARCH_ANNOTATION,
+    TOOLKIT_VALIDATES_INPUT_ANNOTATION,
 )
+from meshagent.api.error_codes import ErrorCode
+from meshagent.api.messaging import ErrorContent
 from meshagent.api import (
     Participant,
     ToolContentSpec,
@@ -81,6 +84,7 @@ class RemoteRoomTool(LocalRoomTool):
         on_behalf_of_id: Optional[str] = None,
         defs: Optional[dict] = None,
         strict: Optional[bool] = None,
+        validates_input_in_executor: bool = False,
     ):
         self._toolkit_name = toolkit_name
         self._participant_id = participant_id
@@ -103,16 +107,25 @@ class RemoteRoomTool(LocalRoomTool):
             rules=rules,
             defs=defs,
             strict=True if strict is None else strict,
+            validates_input_in_executor=validates_input_in_executor,
         )
 
     async def execute(self, context: ToolContext, **kwargs):
-        result = await self.room.agents.invoke_tool(
-            toolkit=self._toolkit_name,
-            tool=self.name,
-            participant_id=self._participant_id,
-            on_behalf_of_id=self._on_behalf_of_id,
-            input=kwargs,
-        )
+        try:
+            result = await self.room.agents.invoke_tool(
+                toolkit=self._toolkit_name,
+                tool=self.name,
+                participant_id=self._participant_id,
+                on_behalf_of_id=self._on_behalf_of_id,
+                input=kwargs,
+            )
+        except RoomException as error:
+            if (
+                self.validates_input_in_executor
+                and error.code == ErrorCode.INVALID_REQUEST
+            ):
+                return ErrorContent(text=str(error), code=error.code)
+            raise
 
         if isinstance(result, AsyncIterable):
             raise RoomException(
@@ -684,6 +697,10 @@ class SingleRoomAgent:
                 participant_id=toolkit_participant_id,
                 defs=tool_description.defs,
                 strict=tool_description.strict,
+                validates_input_in_executor=(
+                    (toolkit.annotations or {}).get(TOOLKIT_VALIDATES_INPUT_ANNOTATION)
+                    == "true"
+                ),
             )
             remote_room_tools.append(tool)
 
